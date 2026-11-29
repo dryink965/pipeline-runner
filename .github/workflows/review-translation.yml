@@ -1,15 +1,17 @@
 name: Review translation (runner)
 
 # 公开 runner：调度并执行私有仓库 textbook-translation-automation 的自动译审。
+# 不使用 GitHub cron（新仓库上经常整日不触发，platform 已知问题）：本工作流由
+# feishu-inbox 心跳在空闲时唤醒，也支持手动触发。book_id 留空 = 自动扫 books/。
 # 本仓库不含任何书籍内容；检出与回写均使用受限令牌（RUNNER_PAT）。
 
 on:
   workflow_dispatch:
     inputs:
       book_id:
-        description: "Book directory name under books/"
+        description: "Book directory name under books/ (empty = auto-scan)"
         required: false
-        default: "current-book"
+        default: ""
         type: string
       chapter:
         description: "Chapter id, e.g. chapter_003 (empty = manifest current_chapter)"
@@ -30,15 +32,12 @@ on:
         required: false
         default: "false"
         type: string
-  schedule:
-    # 不间断节奏：每 30 分钟一轮（跑完即接下一轮；secrets 未配置时 preflight 直接跳过）。
-    - cron: "23,53 * * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: review-translation-current-book
+  group: review-translation
   cancel-in-progress: false
 
 jobs:
@@ -81,7 +80,7 @@ jobs:
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
         run: |
           set -euo pipefail
-          ARGS=(--book-id "${{ inputs.book_id || 'current-book' }}" \
+          ARGS=(--book-id "${{ inputs.book_id || 'auto' }}" \
                 --max-items "${{ inputs.max_items || '75' }}" \
                 --max-tokens "${{ inputs.max_tokens || '500000' }}")
           if [ -n "${{ inputs.chapter }}" ]; then ARGS+=(--chapter "${{ inputs.chapter }}"); fi
@@ -104,7 +103,8 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git commit -m "Automated translation review (runner): ${{ inputs.chapter || 'next chapter' }}"
+          BOOK=$(git diff --cached --name-only | grep -oE '^books/[^/]+/' | head -1 | cut -d/ -f2)
+          git commit -m "Automated translation review (runner): ${{ inputs.chapter || 'next chapter' }} (${BOOK:-auto})"
           for attempt in 1 2 3; do
             git fetch origin book-inbox
             if git rebase origin/book-inbox; then
@@ -126,10 +126,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RUNNER_PAT }}
         run: |
-          if git show --name-only --format= HEAD | grep -q "translated/"; then
+          BOOK=$(git show --name-only --format= HEAD | grep -oE '^books/[^/]+/' | head -1 | cut -d/ -f2 || true)
+          if [ -z "$BOOK" ]; then BOOK="${{ inputs.book_id }}"; fi
+          if [ -z "$BOOK" ] || [ "$BOOK" = "auto" ]; then BOOK="current-book"; fi
+          if git show --name-only --format= HEAD | grep -qE '^books/[^/]+/translated/.*\.md$'; then
             gh workflow run build-pdf.yml --repo dryink965/textbook-translation-automation \
-              --ref book-inbox -f book_id="${{ inputs.book_id || 'current-book' }}" -f build_scope=test
-            echo "Dispatched Build Chinese textbook PDF (test scope)."
+              --ref book-inbox -f book_id="$BOOK" -f build_scope=test
+            echo "Dispatched Build Chinese textbook PDF (test scope) for $BOOK."
           else
             echo "No translated Markdown changed; skip rebuild."
           fi

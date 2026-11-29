@@ -25,6 +25,11 @@ on:
         required: false
         default: "500000"
         type: string
+      probe:
+        description: "Only test LLM provider connectivity (tiny requests), then exit"
+        required: false
+        default: "false"
+        type: string
   schedule:
     # 不间断节奏：每 30 分钟一轮（跑完即接下一轮；secrets 未配置时 preflight 直接跳过）。
     - cron: "23,53 * * * *"
@@ -70,6 +75,8 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_PROVIDER: ${{ secrets.LLM_PROVIDER }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
         run: |
@@ -78,7 +85,11 @@ jobs:
                 --max-items "${{ inputs.max_items || '75' }}" \
                 --max-tokens "${{ inputs.max_tokens || '500000' }}")
           if [ -n "${{ inputs.chapter }}" ]; then ARGS+=(--chapter "${{ inputs.chapter }}"); fi
-          python3 scripts/review_translation.py "${ARGS[@]}"
+          if [ "${{ inputs.probe || 'false' }}" = "true" ]; then
+            python3 scripts/review_translation.py --probe
+          else
+            python3 scripts/review_translation.py "${ARGS[@]}"
+          fi
 
       - name: Commit and push results
         id: commit

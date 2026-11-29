@@ -142,15 +142,15 @@ jobs:
           kick() {
             wf="$1"
             busy=$(gh api "repos/$OWNER_REPO/actions/workflows/$wf/runs?per_page=8" \
-              --jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress")] | length')
+              --jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress")] | length' 2>/dev/null || echo 0)
             if [ "${busy:-0}" != "0" ]; then
               echo "$wf busy (${busy} active/queued); skip this cycle"
               return 0
             fi
-            if gh workflow run "$wf" --repo "$OWNER_REPO" --ref main; then
+            if gh workflow run "$wf" --repo "$OWNER_REPO" --ref main 2>/dev/null; then
               echo "dispatched $wf"
             else
-              echo "::warning::could not dispatch $wf (will retry next cycle)"
+              echo "::warning::could not dispatch $wf (missing or no permission; will retry next cycle)"
             fi
           }
           kick "review-translation.yml"

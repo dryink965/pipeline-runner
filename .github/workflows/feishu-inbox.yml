@@ -150,19 +150,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RUNNER_PAT }}
         run: |
+          # depth = 队列深度：把该工作流的排队+运行中数量补足到 depth；
+          # 多个 run 靠 concurrency 组串行执行，实现近乎连续的审校。
+          # review 每轮只要 ~3-4 分钟，单队列会空等心跳；深度 3 ≈ 吞吐提升 ~3 倍。
           kick() {
             wf="$1"
-            busy=$(gh api "repos/$OWNER_REPO/actions/workflows/$wf/runs?per_page=8" \
+            depth="${2:-1}"
+            active=$(gh api "repos/$OWNER_REPO/actions/workflows/$wf/runs?per_page=12" \
               --jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress")] | length' 2>/dev/null || echo 0)
-            if [ "${busy:-0}" != "0" ]; then
-              echo "$wf busy (${busy} active/queued); skip this cycle"
+            to_dispatch=$((depth - ${active:-0}))
+            if [ "$to_dispatch" -le 0 ]; then
+              echo "$wf queue already full (${active}/${depth}); skip"
               return 0
             fi
-            if gh workflow run "$wf" --repo "$OWNER_REPO" --ref main 2>/dev/null; then
-              echo "dispatched $wf"
-            else
-              echo "::warning::could not dispatch $wf (missing or no permission; will retry next cycle)"
-            fi
+            i=0
+            while [ "$i" -lt "$to_dispatch" ]; do
+              if gh workflow run "$wf" --repo "$OWNER_REPO" --ref main 2>/dev/null; then
+                echo "dispatched $wf (queue $((active + i + 1))/${depth})"
+              else
+                echo "::warning::could not dispatch $wf (missing or no permission; will retry next cycle)"
+              fi
+              i=$((i + 1))
+            done
           }
-          kick "review-translation.yml"
-          kick "translate-initial.yml"
+          kick "review-translation.yml" 3
+          kick "translate-initial.yml" 1

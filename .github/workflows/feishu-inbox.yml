@@ -1,0 +1,76 @@
+name: Feishu intake (runner)
+
+# 公开 runner：调度并执行私有仓库的飞书收书任务。
+# 用户把 PDF 私聊发给飞书机器人 -> 本工作流每小时拉取新文件 -> 分卷调 MinerU ->
+# 解析结果提交回私有仓库 -> 在飞书里回复进度。PDF 不经过 GitHub，本仓库不含任何内容。
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "7 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feishu-inbox
+  cancel-in-progress: false
+
+jobs:
+  intake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      RUNNER_PAT: ${{ secrets.RUNNER_PAT }}
+      FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+      FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+    steps:
+      - name: Preflight
+        id: preflight
+        run: |
+          if [ -z "$RUNNER_PAT" ] || [ -z "$FEISHU_APP_ID" ] || [ -z "$FEISHU_APP_SECRET" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::runner secrets are not configured yet; skipping this run."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the private pipeline repo
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          fetch-depth: 0
+
+      - name: Pull new PDFs from Feishu and parse
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          MINERU_API_TOKEN: ${{ secrets.MINERU_API_TOKEN }}
+        run: python3 scripts/feishu_inbox.py
+
+      - name: Commit and push results
+        if: steps.preflight.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "translation-runner[bot]"
+          git config user.email "translation-runner[bot]@users.noreply.github.com"
+          git add -A books/ incoming/
+          if git diff --cached --quiet; then
+            echo "No new files or results."
+            exit 0
+          fi
+          git commit -m "Feishu intake: parse new textbook PDFs (runner)"
+          for attempt in 1 2 3; do
+            git fetch origin book-inbox
+            if git rebase origin/book-inbox; then
+              if git push origin HEAD:book-inbox; then exit 0; fi
+            else
+              git rebase --abort || true
+            fi
+            echo "Push attempt ${attempt} failed; refreshing and retrying."
+            sleep 10
+          done
+          echo "::error::Could not publish Feishu intake results after 3 attempts."
+          exit 1

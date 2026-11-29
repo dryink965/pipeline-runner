@@ -1,0 +1,121 @@
+name: Review translation (runner)
+
+# 公开 runner：调度并执行私有仓库 textbook-translation-automation 的自动译审。
+# 本仓库不含任何书籍内容；检出与回写均使用受限令牌（RUNNER_PAT）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      book_id:
+        description: "Book directory name under books/"
+        required: false
+        default: "current-book"
+        type: string
+      chapter:
+        description: "Chapter id, e.g. chapter_003 (empty = manifest current_chapter)"
+        required: false
+        type: string
+      max_items:
+        description: "Max items to review in this run"
+        required: false
+        default: "75"
+        type: string
+      max_tokens:
+        description: "Hard token budget for this run"
+        required: false
+        default: "500000"
+        type: string
+  schedule:
+    # 活跃期每 2 小时一轮；secrets 未配置时 preflight 会直接跳过。
+    - cron: "37 */2 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-translation-current-book
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUNNER_PAT: ${{ secrets.RUNNER_PAT }}
+    steps:
+      - name: Preflight
+        id: preflight
+        run: |
+          if [ -z "$RUNNER_PAT" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::RUNNER_PAT is not configured yet; skipping this run."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the private pipeline repo
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          fetch-depth: 0
+
+      - name: Review items against the source
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          LLM_API_BASE_URL: ${{ secrets.LLM_API_BASE_URL }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_PROVIDER: ${{ secrets.LLM_PROVIDER }}
+        run: |
+          set -euo pipefail
+          ARGS=(--book-id "${{ inputs.book_id || 'current-book' }}" \
+                --max-items "${{ inputs.max_items || '75' }}" \
+                --max-tokens "${{ inputs.max_tokens || '500000' }}")
+          if [ -n "${{ inputs.chapter }}" ]; then ARGS+=(--chapter "${{ inputs.chapter }}"); fi
+          python3 scripts/review_translation.py "${ARGS[@]}"
+
+      - name: Commit and push results
+        id: commit
+        if: steps.preflight.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "translation-runner[bot]"
+          git config user.email "translation-runner[bot]@users.noreply.github.com"
+          git add -A books/
+          if git diff --cached --quiet; then
+            echo "No review changes."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit -m "Automated translation review (runner): ${{ inputs.chapter || 'next chapter' }}"
+          for attempt in 1 2 3; do
+            git fetch origin book-inbox
+            if git rebase origin/book-inbox; then
+              if git push origin HEAD:book-inbox; then
+                echo "changed=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              git rebase --abort || true
+            fi
+            echo "Push attempt ${attempt} failed; refreshing and retrying."
+            sleep 10
+          done
+          echo "::error::Could not publish review results after 3 attempts."
+          exit 1
+
+      - name: Rebuild test PDF when the translation changed
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+        run: |
+          if git show --name-only --format= HEAD | grep -q "translated/"; then
+            gh workflow run build-pdf.yml --repo dryink965/textbook-translation-automation \
+              --ref book-inbox -f book_id="${{ inputs.book_id || 'current-book' }}" -f build_scope=test
+            echo "Dispatched Build Chinese textbook PDF (test scope)."
+          else
+            echo "No translated Markdown changed; skip rebuild."
+          fi

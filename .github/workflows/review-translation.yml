@@ -26,8 +26,8 @@ on:
         default: "500000"
         type: string
   schedule:
-    # 活跃期每 2 小时一轮；secrets 未配置时 preflight 会直接跳过。
-    - cron: "37 */2 * * *"
+    # 不间断节奏：每 30 分钟一轮（跑完即接下一轮；secrets 未配置时 preflight 直接跳过）。
+    - cron: "23,53 * * * *"
 
 permissions:
   contents: read

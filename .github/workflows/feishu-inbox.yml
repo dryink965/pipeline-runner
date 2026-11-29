@@ -1,13 +1,25 @@
 name: Feishu intake (runner)
 
-# 公开 runner：调度并执行私有仓库的飞书收书任务。
-# 用户把 PDF 私聊发给飞书机器人 -> 本工作流每小时拉取新文件 -> 分卷调 MinerU ->
-# 解析结果提交回私有仓库 -> 在飞书里回复进度。PDF 不经过 GitHub，本仓库不含任何内容。
+# 公开 runner 的「心跳」工作流。GitHub 的 cron schedule 在新仓库上经常整日不触发
+# （platform 已知问题，手动触发正常），因此这里不使用 schedule，改用自续跑链：
+#   每轮开始时先触发下一轮（下一轮排队，轮到它时睡满 15 分钟间隔再干活），然后自己干活。
+# 链条停止方式：在 Actions 页面禁用本工作流，或用 rearm=false 手动触发一次。
+# 每轮末尾顺带唤醒 review-translation 与 translate-initial（各自空闲时才派发）。
+# 本仓库不含任何书籍内容；检出与回写均使用受限令牌（RUNNER_PAT）。
 
 on:
-  workflow_dispatch: {}
-  schedule:
-    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      rearm:
+        description: "Dispatch the next heartbeat at start (false = stop the loop)"
+        required: false
+        default: "true"
+        type: string
+      pace:
+        description: "Sleep until the 15-minute mark before working (false = work immediately)"
+        required: false
+        default: "true"
+        type: string
 
 permissions:
   contents: read
@@ -15,6 +27,9 @@ permissions:
 concurrency:
   group: feishu-inbox
   cancel-in-progress: false
+
+env:
+  OWNER_REPO: dryink965/pipeline-runner
 
 jobs:
   intake:
@@ -25,12 +40,56 @@ jobs:
       FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
       FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
     steps:
+      - name: Remember when this run started
+        id: self
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+        run: |
+          TS=$(gh api "repos/$OWNER_REPO/actions/runs?per_page=1" --jq '.workflow_runs[0].created_at')
+          echo "started_at=$TS" >> "$GITHUB_OUTPUT"
+          echo "this run started at $TS"
+
+      - name: Re-arm next heartbeat
+        if: ${{ inputs.rearm != 'false' }}
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh workflow run feishu-inbox.yml --repo "$OWNER_REPO" --ref main -f rearm=true -f pace=true; then
+              echo "next heartbeat dispatched (it will pace itself to the 15-minute mark)"
+              exit 0
+            fi
+            echo "dispatch attempt ${attempt} failed; retrying in 5s"
+            sleep 5
+          done
+          echo "::error::could not dispatch the next heartbeat; the loop stops until this workflow is run again."
+          exit 1
+
+      - name: Pace to the 15-minute mark
+        if: ${{ inputs.pace != 'false' }}
+        env:
+          SELF_STARTED: ${{ steps.self.outputs.started_at }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, os, time
+          started = os.environ["SELF_STARTED"]
+          t0 = dt.datetime.fromisoformat(started.replace("Z", "+00:00"))
+          due = t0.timestamp() + 15 * 60
+          left = due - time.time()
+          if left > 0:
+              left = min(left, 18 * 60)
+              print(f"sleeping {left:.0f}s until the 15-minute mark")
+              time.sleep(left)
+          else:
+              print("already past the mark; no sleep")
+          PY
+
       - name: Preflight
         id: preflight
         run: |
           if [ -z "$RUNNER_PAT" ] || [ -z "$FEISHU_APP_ID" ] || [ -z "$FEISHU_APP_SECRET" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::runner secrets are not configured yet; skipping this run."
+            echo "::notice::runner secrets are not configured yet; skipping this cycle's work."
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
@@ -74,3 +133,25 @@ jobs:
           done
           echo "::error::Could not publish Feishu intake results after 3 attempts."
           exit 1
+
+      - name: Kick review and initial translation when idle
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+        run: |
+          kick() {
+            wf="$1"
+            busy=$(gh api "repos/$OWNER_REPO/actions/workflows/$wf/runs?per_page=8" \
+              --jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress")] | length')
+            if [ "${busy:-0}" != "0" ]; then
+              echo "$wf busy (${busy} active/queued); skip this cycle"
+              return 0
+            fi
+            if gh workflow run "$wf" --repo "$OWNER_REPO" --ref main; then
+              echo "dispatched $wf"
+            else
+              echo "::warning::could not dispatch $wf (will retry next cycle)"
+            fi
+          }
+          kick "review-translation.yml"
+          kick "translate-initial.yml"

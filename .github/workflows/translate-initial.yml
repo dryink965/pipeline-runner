@@ -102,6 +102,7 @@ jobs:
                      --probe-chunks "${{ inputs.probe_chunks || '2' }}"
                      --probe-out "${{ inputs.probe_out || 'books/current-book/_probe-auto-transl.md' }}")
             fi
+            if [ -n "${{ inputs.book_id }}" ]; then ARGS+=(--book-id "${{ inputs.book_id }}"); fi
             python3 scripts/translate_initial.py "${ARGS[@]}"
             exit 0
           fi

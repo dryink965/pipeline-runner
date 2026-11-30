@@ -6,6 +6,8 @@ name: Feishu intake (runner)
 # 链条停止方式：在 Actions 页面禁用本工作流，或用 rearm=false 手动触发一次。
 # 每轮末尾顺带唤醒 review-translation 与 translate-initial（各自空闲时才派发）。
 # 本仓库不含任何书籍内容；检出与回写均使用受限令牌（RUNNER_PAT）。
+# 两条取件车道共用一轮心跳：教材 PDF → 翻译链路（scripts/feishu_inbox.py）；
+# B站链接 / 录音文件 → 讲义链路（scripts/feishu_course_intake.py，问答式收信息）。
 
 on:
   workflow_dispatch:
@@ -39,6 +41,7 @@ jobs:
       RUNNER_PAT: ${{ secrets.RUNNER_PAT }}
       FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
       FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+      INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
     steps:
       - name: Remember when this run started
         id: self
@@ -146,6 +149,16 @@ jobs:
           done
           echo "::error::Could not publish Feishu intake results after 3 attempts."
           exit 1
+
+      - name: Check out runner repo (course lane script)
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: runner-self
+
+      - name: Course-notes Feishu lane (Bilibili links and recordings)
+        if: steps.preflight.outputs.ready == 'true'
+        run: python3 runner-self/scripts/feishu_course_intake.py
 
       - name: Kick review and initial translation when idle
         if: steps.preflight.outputs.ready == 'true'

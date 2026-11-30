@@ -89,6 +89,13 @@ def github_api(method: str, path: str, token: str, payload=None):
 
 
 def load_state(token: str) -> tuple[dict, str | None]:
+    inbox_root = os.environ.get("COURSE_INBOX_PATH", "")
+    if inbox_root:
+        local_state = Path(inbox_root).resolve() / STATE_PATH
+        if not local_state.is_file():
+            return json.loads(json.dumps(DEFAULT_STATE)), None
+        return json.loads(local_state.read_text(encoding="utf-8")), None
+
     status, resp = github_api(
         "GET", f"/repos/{STATE_REPO}/contents/{STATE_PATH}?ref=main", token
     )
@@ -101,6 +108,16 @@ def load_state(token: str) -> tuple[dict, str | None]:
 
 
 def save_state(token: str, state: dict, sha: str | None) -> None:
+    inbox_root = os.environ.get("COURSE_INBOX_PATH", "")
+    if inbox_root:
+        local_state = Path(inbox_root).resolve() / STATE_PATH
+        local_state.parent.mkdir(parents=True, exist_ok=True)
+        local_state.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return
+
     body = {
         "message": "ci: course feishu lane state [skip ci]",
         "content": base64.b64encode(

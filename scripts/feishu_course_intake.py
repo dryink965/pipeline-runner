@@ -410,6 +410,14 @@ def advance_course_pdf_marker(
     return marker_text, tagged_pdf, next_marker
 
 
+def is_course_reference_pdf(file_name: str, tagged_by_chat_marker: bool = False) -> bool:
+    """Classify course PDFs using the marker result captured before state advances."""
+    if Path(str(file_name or "")).suffix.lower() != ".pdf":
+        return False
+    named_course_pdf = Path(str(file_name)).stem.lower().startswith(("课程_", "course_"))
+    return named_course_pdf or tagged_by_chat_marker
+
+
 def select_new_user_messages(messages: list[dict], state: dict) -> tuple[list[dict], bool]:
     """Filter the inclusive, second-granularity Feishu query by millisecond watermark."""
     watermark = int(state.get("last_create_time") or 0)
@@ -630,14 +638,9 @@ def main() -> int:
             file_name = str(content.get("file_name", "") or "")
             file_key = str(content.get("file_key", "") or "")
             ext = Path(file_name).suffix.lower()
-            marked_course_pdf = course_pdf_marker_applies_to_message(
-                course_pdf_marker, msg_type, file_name, msg.get("create_time", "0")
-            )
-            named_course_pdf = (
-                ext == ".pdf"
-                and Path(file_name).stem.lower().startswith(("课程_", "course_"))
-            )
-            if ext == ".pdf" and (named_course_pdf or marked_course_pdf):
+            # Use marker_pdf_message captured by advance_course_pdf_marker above.
+            # course_pdf_marker has already advanced (and is now None) for this same PDF.
+            if is_course_reference_pdf(file_name, marker_pdf_message):
                 course_pdf_marker = None
                 state_changed = True
                 try:

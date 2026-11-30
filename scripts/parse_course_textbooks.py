@@ -59,6 +59,9 @@ def find_result_root(root: Path) -> Path:
     result_root = selected.parent
     if selected.name != "full.md":
         shutil.copy2(selected, result_root / "full.md")
+    oversized = [path for path in result_root.rglob("*") if path.is_file() and path.stat().st_size > MAX_BOOK_BYTES]
+    if oversized:
+        raise RuntimeError(f"MinerU output contains a file larger than 90 MiB: {oversized[0].name}")
     json_files = [path for path in result_root.rglob("*.json") if path.is_file()]
     if not json_files:
         raise RuntimeError("MinerU ZIP contains no JSON structure output")

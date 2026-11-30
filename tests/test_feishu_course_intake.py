@@ -20,6 +20,36 @@ class FakeFeishu:
 
 
 class CourseIntakeTests(unittest.TestCase):
+    def test_parse_course_semester_metadata(self):
+        self.assertEqual(module.parse_course_semester("微分几何 2026-秋季"), ("微分几何", "2026-秋季"))
+        self.assertEqual(module.parse_course_semester("  优化理论   2027春  "), ("优化理论", "2027春"))
+        self.assertIsNone(module.parse_course_semester("只有课程名"))
+        self.assertIsNone(module.parse_course_semester("../escape 2026秋"))
+
+    def test_course_book_archive_preserves_original_and_indexes_semester(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fs = FakeFeishu(b"%PDF-1.7\\noriginal-pdf")
+            pending = {
+                "file_message_id": "msg-book-1",
+                "file_key": "file-key-1",
+                "file_name": "教材A.pdf",
+            }
+            first = module.archive_course_book(fs, pending, root, "微分几何", "2026-秋季")
+            original = root / "books" / first["book_id"] / "original.pdf"
+            manifest = root / "books" / first["book_id"] / "manifest.json"
+            catalogue = root / "courses" / "微分几何" / "2026-秋季" / "manifest.json"
+            self.assertEqual(original.read_bytes(), fs.payload)
+            self.assertTrue(json.loads(manifest.read_text(encoding="utf-8"))["original_retained"])
+            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["mineru"]["status"], "pending_local")
+            self.assertEqual(json.loads(catalogue.read_text(encoding="utf-8"))["books"][0]["book_id"], first["book_id"])
+
+            second = module.archive_course_book(fs, pending, root, "微分几何", "2027-春季")
+            self.assertEqual(first["book_id"], second["book_id"])
+            self.assertEqual(original.read_bytes(), fs.payload)
+            second_catalogue = root / "courses" / "微分几何" / "2027-春季" / "manifest.json"
+            self.assertEqual(json.loads(second_catalogue.read_text(encoding="utf-8"))["books"][0]["book_id"], first["book_id"])
+
     def test_parse_course_and_lecture(self):
         self.assertEqual(module.parse_course_lecture("最优化理论 第11讲"), ("最优化理论", "第11讲"))
         self.assertEqual(module.parse_course_lecture("最优化理论 #"), ("最优化理论", ""))

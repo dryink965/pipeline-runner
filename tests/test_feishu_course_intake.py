@@ -228,6 +228,61 @@ class CourseIntakeTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, "录音文件"):
                 module.save_board_image(fs, pending, "", root)
 
+    def test_bilibili_board_image_is_rejected_before_download_or_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lecture = root / "inbox" / "问问几何" / "第01讲"
+            lecture.mkdir(parents=True)
+            (lecture / "audio.mp3").write_bytes(b"audio")
+            (lecture / "lecture.yaml").write_text(
+                "source:\\n  type: bilibili\\n  url: https://www.bilibili.com/video/BV123\\n"
+                "site:\\n  source_type: B站视频\\n",
+                encoding="utf-8",
+            )
+
+            class NoDownloadFeishu:
+                called = False
+                def download_resource(self, *args):
+                    self.called = True
+                    raise AssertionError("Bilibili board images must not be downloaded")
+
+            fs = NoDownloadFeishu()
+            pending = {
+                "course": "问问几何", "lecture": "第01讲",
+                "file_message_id": "m-bili", "file_key": "k-bili",
+            }
+            with self.assertRaisesRegex(module.BoardImageSourceError, "B站链接"):
+                module.save_board_image(fs, pending, "", root)
+            self.assertFalse(fs.called)
+            self.assertFalse((lecture / "board").exists())
+            self.assertIn("B站视频", (lecture / "lecture.yaml").read_text(encoding="utf-8"))
+
+    def test_unknown_or_conflicting_board_source_is_rejected(self):
+        cases = [
+            "schema_version: 1\\n",
+            "source:\\n  type: recording\\nsite:\\n  source_type: B站视频\\n",
+            "source:\\n  type: bilibili\\nsite:\\n  source_type: 课堂录音\\n",
+        ]
+        for metadata in cases:
+            with self.subTest(metadata=metadata), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                lecture = root / "inbox" / "course" / "lecture"
+                lecture.mkdir(parents=True)
+                (lecture / "audio.mp3").write_bytes(b"audio")
+                (lecture / "lecture.yaml").write_text(metadata, encoding="utf-8")
+
+                class NoDownloadFeishu:
+                    def download_resource(self, *args):
+                        raise AssertionError("unknown/conflicting source must fail before download")
+
+                pending = {
+                    "course": "course", "lecture": "lecture",
+                    "file_message_id": "m-unknown", "file_key": "k-unknown",
+                }
+                with self.assertRaises(module.BoardImageSourceError):
+                    module.save_board_image(NoDownloadFeishu(), pending, "", root)
+                self.assertFalse((lecture / "board").exists())
+
     def test_board_image_limit_is_nine(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

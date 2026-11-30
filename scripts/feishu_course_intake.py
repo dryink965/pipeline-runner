@@ -261,7 +261,7 @@ def q1_text(kind: str, file_name: str, override: bool) -> str:
             f"录音《{file_name}》")
     return (
         f"{head}{what}。\n"
-        ("请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）；板书图片必须填写两项，且该讲次需先有录音和 lecture.yaml。"
+        + ("请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）；板书图片必须填写两项，且该讲次需先有录音和 lecture.yaml。"
          if kind == "board_image" else
          "请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）。\n"
          "哪一部分不确定，就用 # 代替（只发一个 # 就是全部自动取名）。")

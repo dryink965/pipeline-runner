@@ -158,9 +158,11 @@ jobs:
           BOOK=$(git show --name-only --format= HEAD | grep -oE '^books/[^/]+/' | head -1 | cut -d/ -f2 || true)
           if [ -z "$BOOK" ]; then echo "no book path in commit; skip"; exit 0; fi
           if git show --name-only --format= HEAD | grep -qE '^books/[^/]+/translated/.*\.md$'; then
-            gh workflow run build-pdf.yml --repo dryink965/textbook-translation-automation \
-              --ref book-inbox -f book_id="$BOOK" -f build_scope=test
-            echo "Dispatched Build Chinese textbook PDF (test scope) for $BOOK."
+            # 2026-11-30：改为公开 runner 的 build-pdf.yml（公开仓不计 Actions 分钟）。
+            # 私有仓额度有限，编译不再进私有仓（其工作流已被禁用，12-01 额度重置后也只保留手动档）。
+            gh workflow run build-pdf.yml --repo dryink965/pipeline-runner \
+              --ref main -f book_id="$BOOK" -f build_scope=test
+            echo "Dispatched Build textbook PDF (runner, test scope) for $BOOK."
           else
             echo "No translated Markdown changed; skip rebuild."
           fi

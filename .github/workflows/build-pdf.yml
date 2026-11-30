@@ -1,0 +1,220 @@
+name: Build textbook PDF (runner)
+
+# 私有仓 build-pdf.yml 的公开 runner 版。私有仓 Actions 分钟只对私有仓计费，
+# 公开仓不限时——私有仓额度耗尽或需要省额度时，用本工作流完成 test/full 编译。
+# 构建环境与私有仓一致（同一 build_book.py、同一 texlive 套件与字体）。
+# 日志纪律：本仓库公开、日志人人可读——编译完整输出写入临时文件，只回显
+# ::error::/::warning:: 行与摘要行，书内容不进公开日志。
+# 产物不上传 artifact（公开 artifact 会泄露 PDF），直接提交回私有仓 book-inbox。
+
+on:
+  workflow_dispatch:
+    inputs:
+      book_id:
+        description: "Book directory name under books/"
+        required: false
+        default: "current-book"
+        type: string
+      build_scope:
+        description: "Use test for preface + Chapters 1-3, or full for the whole book"
+        required: true
+        default: "test"
+        type: choice
+        options:
+          - test
+          - full
+      allow_missing_chars:
+        description: "1 = downgrade XeLaTeX missing-character gate to a warning"
+        required: false
+        default: "0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-pdf-runner
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BOOK_ID: ${{ inputs.book_id || 'current-book' }}
+      BUILD_SCOPE: ${{ inputs.build_scope || 'test' }}
+      BUILD_ALLOW_MISSING_CHARS: ${{ inputs.allow_missing_chars || '0' }}
+    steps:
+      - name: Check out the private pipeline repo
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          fetch-depth: 0
+
+      - name: Install system dependencies and Chinese fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pandoc texlive-xetex texlive-latex-recommended texlive-latex-extra texlive-pictures texlive-science \
+            texlive-lang-chinese texlive-bibtex-extra texlive-fonts-recommended texlive-fonts-extra lmodern biber \
+            fonts-noto-cjk fonts-texgyre poppler-utils
+
+          # Fail early if any class-required font or TeX package is unavailable.
+          fc-match -f '%{family}\\n' 'TeX Gyre Termes' | grep -qi 'TeX Gyre Termes'
+          fc-match -f '%{family}\\n' 'TeX Gyre Heros' | grep -qi 'TeX Gyre Heros'
+          fc-match -f '%{family}\\n' 'Noto Serif CJK SC' | grep -qi 'Noto Serif CJK'
+          fc-match -f '%{family}\\n' 'Noto Sans CJK SC' | grep -qi 'Noto Sans CJK'
+          mono_cjk_family="$(fc-match -f '%{family}\\n' 'Noto Sans Mono CJK SC')"
+          echo "Noto Sans Mono CJK resolved family: ${mono_cjk_family}"
+          printf '%s\\n' "${mono_cjk_family}" | grep -Eqi 'Noto Sans Mono.*CJK'
+          kpsewhich adforn.sty
+          kpsewhich pifont.sty
+          kpsewhich manfnt.sty
+          kpsewhich bbding.sty
+          kpsewhich lmodern.sty
+          kpsewhich kvoptions.sty
+          kpsewhich etoolbox.sty
+          kpsewhich setspace.sty
+          kpsewhich csquotes.sty
+          kpsewhich hyperref.sty
+          kpsewhich geometry.sty
+          kpsewhich indentfirst.sty
+          kpsewhich comment.sty
+          kpsewhich iftex.sty
+          kpsewhich fontspec.sty
+          kpsewhich ctex.sty
+          kpsewhich anyfontsize.sty
+          kpsewhich xcolor.sty
+          kpsewhich mwe.sty
+          kpsewhich enumerate.sty
+          kpsewhich enumitem.sty
+          kpsewhich caption.sty
+          kpsewhich footmisc.sty
+          kpsewhich graphicx.sty
+          kpsewhich amsmath.sty
+          kpsewhich amsthm.sty
+          kpsewhich mathrsfs.sty
+          kpsewhich amsfonts.sty
+          kpsewhich amssymb.sty
+          kpsewhich booktabs.sty
+          kpsewhich multicol.sty
+          kpsewhich multirow.sty
+          kpsewhich fancyvrb.sty
+          kpsewhich makecell.sty
+          kpsewhich lipsum.sty
+          kpsewhich hologo.sty
+          kpsewhich titlesec.sty
+          kpsewhich appendix.sty
+          kpsewhich biblatex.sty
+          kpsewhich tikz.sty
+          kpsewhich pgf.sty
+          kpsewhich zhnumber.sty
+          kpsewhich apptools.sty
+          kpsewhich pifont.sty
+          kpsewhich manfnt.sty
+          kpsewhich bbding.sty
+          kpsewhich tcolorbox.sty
+          kpsewhich adforn.sty
+          kpsewhich fancyhdr.sty
+          kpsewhich listings.sty
+          kpsewhich bm.sty
+          kpsewhich calc.sty
+          kpsewhich tocloft.sty
+          biber --version
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Build and validate PDF (full output kept out of the public log)
+        run: |
+          code=0
+          python scripts/build_book.py > "${RUNNER_TEMP}/build_output.log" 2>&1 || code=$?
+          echo "build_book.py exit code: ${code}"
+          grep -E '^::(error|warning|notice)::' "${RUNNER_TEMP}/build_output.log" || true
+          grep -E '^Built and structurally validated' "${RUNNER_TEMP}/build_output.log" || true
+          if [ "$code" -ne 0 ]; then
+            echo "::error::build_book.py failed (exit ${code}). Full log is NOT printed here (public log hygiene)."
+            exit 1
+          fi
+
+      - name: Commit generated PDF and manifest to the private repo
+        env:
+          RUNNER_PAT: ${{ secrets.RUNNER_PAT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BOOK_DIR="books/${BOOK_ID:-current-book}"
+          MANIFEST="${BOOK_DIR}/manifest.json"
+          if [ "${BUILD_SCOPE:-test}" = "test" ]; then
+            OUTPUT="${BOOK_DIR}/output/${BOOK_ID:-current-book}.elegantbook-test.pdf"
+            BUILD_KEY="pdf_build_test"
+          else
+            OUTPUT="${BOOK_DIR}/output/${BOOK_ID:-current-book}.zh.pdf"
+            BUILD_KEY="pdf_build"
+          fi
+
+          # Preserve this run's validated build while refreshing the branch.
+          mkdir -p "${RUNNER_TEMP}/generated"
+          cp "$OUTPUT" "${RUNNER_TEMP}/generated/output.pdf"
+          cp "$MANIFEST" "${RUNNER_TEMP}/generated/manifest.json"
+
+          git config user.name "translation-runner[bot]"
+          git config user.email "translation-runner[bot]@users.noreply.github.com"
+
+          # 显式用 RUNNER_PAT 推回私有仓。
+          git remote set-url origin "https://x-access-token:${RUNNER_PAT}@github.com/dryink965/textbook-translation-automation.git"
+
+          # A translation commit may land while XeLaTeX is running. Rebase is
+          # avoided: reset to the latest branch and merge only this build's
+          # metadata, preserving newer translation/manifest changes.
+          for attempt in 1 2 3; do
+            echo "Publishing PDF build (attempt ${attempt}/3)"
+            git fetch origin book-inbox
+            git reset --hard origin/book-inbox
+
+            mkdir -p "$(dirname "$OUTPUT")"
+            cp "${RUNNER_TEMP}/generated/output.pdf" "$OUTPUT"
+
+            python - "$MANIFEST" "${RUNNER_TEMP}/generated/manifest.json" "$BUILD_KEY" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          current_path = Path(sys.argv[1])
+          built_path = Path(sys.argv[2])
+          build_key = sys.argv[3]
+          current = json.loads(current_path.read_text(encoding="utf-8"))
+          built = json.loads(built_path.read_text(encoding="utf-8"))
+          if build_key not in built:
+              raise SystemExit(f"Generated manifest is missing {build_key}")
+          current[build_key] = built[build_key]
+          current_path.write_text(
+              json.dumps(current, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+            git add "$MANIFEST" "$OUTPUT"
+            if git diff --cached --quiet; then
+              echo "Generated PDF and build metadata already match the branch."
+              exit 0
+            fi
+            git commit -m "Build ElegantBook Chinese textbook PDF (runner)"
+            if git push origin HEAD:book-inbox; then
+              echo "Published generated PDF and manifest."
+              exit 0
+            fi
+            echo "Push rejected because the branch advanced; refreshing and retrying."
+          done
+
+          echo "::error::Could not publish PDF build after 3 attempts."
+          exit 1

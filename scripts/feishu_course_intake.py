@@ -383,6 +383,33 @@ def course_pdf_marker_applies_to_message(
     )
 
 
+def advance_course_pdf_marker(
+    marker: dict | None, message: dict, content: dict
+) -> tuple[bool, bool, dict | None]:
+    """Advance the one-shot marker for one user message.
+
+    Returns (is_marker_text, is_tagged_pdf, next_marker). Call only for user messages.
+    """
+    msg_type = str(message.get("msg_type", ""))
+    create_time = message.get("create_time", "0")
+    marker_text = msg_type == "text" and is_course_pdf_marker(content.get("text", ""))
+    tagged_pdf = course_pdf_marker_applies_to_message(
+        marker, msg_type, str(content.get("file_name", "") or ""), create_time
+    )
+    if marker_text:
+        next_marker = {
+            "message_id": str(message.get("message_id", "")),
+            "create_time": str(create_time),
+        }
+    elif marker is not None and not tagged_pdf:
+        next_marker = None
+    elif tagged_pdf:
+        next_marker = None
+    else:
+        next_marker = None
+    return marker_text, tagged_pdf, next_marker
+
+
 def select_new_user_messages(messages: list[dict], state: dict) -> tuple[list[dict], bool]:
     """Filter the inclusive, second-granularity Feishu query by millisecond watermark."""
     watermark = int(state.get("last_create_time") or 0)
@@ -477,23 +504,16 @@ def main() -> int:
         except ValueError:
             content = {}
 
-        marker_message = msg_type == "text" and is_course_pdf_marker(content.get("text", ""))
-        marker_pdf_message = course_pdf_marker_applies_to_message(
-            course_pdf_marker, msg_type, str(content.get("file_name", "") or ""),
-            msg.get("create_time", "0"),
+        marker_message, marker_pdf_message, next_course_pdf_marker = advance_course_pdf_marker(
+            course_pdf_marker, msg, content
         )
-        if course_pdf_marker and not marker_message and not marker_pdf_message:
-            # Any intervening user message other than the immediately following PDF cancels it.
-            course_pdf_marker = None
+        if next_course_pdf_marker != course_pdf_marker:
+            course_pdf_marker = next_course_pdf_marker
             state_changed = True
 
         if msg_type == "text":
             text = str(content.get("text", "") or "")
-            if is_course_pdf_marker(text):
-                course_pdf_marker = {
-                    "message_id": message_id,
-                    "create_time": str(msg.get("create_time", "0")),
-                }
+            if marker_message:
                 state_changed = True
                 log("input: one-shot course PDF marker")
                 if not dry_run:

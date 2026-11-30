@@ -4,10 +4,8 @@ name: Feishu intake (runner)
 # （platform 已知问题，手动触发正常），因此这里不使用 schedule，改用自续跑链：
 #   每轮开始时先触发下一轮（下一轮排队，轮到它时睡满 15 分钟间隔再干活），然后自己干活。
 # 链条停止方式：在 Actions 页面禁用本工作流，或用 rearm=false 手动触发一次。
-# 本工作流仅负责飞书收件与解析，不再启动旧 API 初译/审校流程。
-# 本仓库不含任何书籍内容；检出与回写均使用受限令牌（RUNNER_PAT）。
-# 教材 PDF → MinerU 解析；
-# B站链接 / 录音文件 → 讲义链路（scripts/feishu_course_intake.py，问答式收信息）。
+# 本工作流负责飞书统一收件：普通教材 PDF → MinerU；课程 PDF、课程媒体与板书图片 → 独立课程收件箱。
+# 旧 API 初译/审校不在此入口调度；本仓库不保存教材正文或正式译文。
 
 on:
   workflow_dispatch:
@@ -69,11 +67,11 @@ jobs:
               echo "successor already dispatched (${NEWER} newer run(s)); skipping"
               return 0
             fi
-            gh workflow run feishu-inbox.yml --repo "$OWNER_REPO" --ref main -f rearm=true -f pace=true
+            gh workflow run feishu-inbox.yml --repo "$OWNER_REPO" --ref "$GITHUB_REF_NAME" -f rearm=true -f pace=true
           }
           for attempt in 1 2 3; do
             if ensure_next; then
-              echo "next heartbeat ensured (it will pace itself to the 15-minute mark)"
+              echo "next heartbeat ensured on $GITHUB_REF_NAME (it will pace itself to the 15-minute mark)"
               exit 0
             fi
             echo "dispatch attempt ${attempt} failed; retrying in 8s"
@@ -155,9 +153,57 @@ jobs:
         if: steps.preflight.outputs.ready == 'true'
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.ref_name }}
           path: runner-self
 
-      - name: Course-notes Feishu lane (Bilibili links and recordings)
+      - name: Course lane preflight
+        id: course_preflight
         if: steps.preflight.outputs.ready == 'true'
+        run: |
+          if [ -z "$INBOX_TOKEN" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::INBOX_TOKEN is missing; textbook intake remains enabled, course lane is skipped."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out private course inbox
+        if: steps.course_preflight.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/course-notes-inbox
+          ref: main
+          token: ${{ secrets.INBOX_TOKEN }}
+          path: course-inbox
+
+      - name: Course-notes Feishu lane (Bilibili, recordings, board images and tagged PDFs)
+        if: steps.course_preflight.outputs.ready == 'true'
+        env:
+          COURSE_INBOX_PATH: course-inbox
         run: python3 runner-self/scripts/feishu_course_intake.py
+
+      - name: Commit course inbox changes
+        if: steps.course_preflight.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          git -C course-inbox config user.name "course-inbox[bot]"
+          git -C course-inbox config user.email "course-inbox[bot]@users.noreply.github.com"
+          git -C course-inbox add -A -- inbox books incoming
+          if git -C course-inbox diff --cached --quiet; then
+            echo "No new course files."
+            exit 0
+          fi
+          git -C course-inbox commit -m "Feishu intake: add course materials"
+          for attempt in 1 2 3; do
+            git -C course-inbox fetch origin main
+            if git -C course-inbox rebase origin/main; then
+              if git -C course-inbox push origin HEAD:main; then exit 0; fi
+            else
+              git -C course-inbox rebase --abort || true
+            fi
+            echo "Course inbox push attempt ${attempt} failed; refreshing."
+            sleep 10
+          done
+          echo "::error::Could not publish course inbox files after 3 attempts."
+          exit 1
 

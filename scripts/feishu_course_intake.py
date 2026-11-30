@@ -470,8 +470,33 @@ def main() -> int:
             file_name = str(content.get("file_name", "") or "")
             file_key = str(content.get("file_key", "") or "")
             ext = Path(file_name).suffix.lower()
+            if ext == ".pdf" and Path(file_name).stem.lower().startswith(("课程_", "course_")):
+                try:
+                    payload = fs.download_resource(message_id, file_key, "file")
+                    if not payload.startswith(b"%PDF-"):
+                        raise RuntimeError("下载内容不是有效 PDF")
+                    if len(payload) > 100 * 1024 * 1024:
+                        raise RuntimeError("课程 PDF 超过 100 MiB 上限")
+                    stem = Path(file_name).stem
+                    book_id = sanitize_slug(stem)
+                    if not book_id:
+                        book_id = "course-book-" + hashlib.sha256(file_name.encode("utf-8")).hexdigest()[:10]
+                    book_dir = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve() / "books" / book_id
+                    target = book_dir / "original.pdf"
+                    if target.exists():
+                        raise FileExistsError(f"课程教材 ID 已存在：{book_id}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(payload)
+                    log("input: course reference PDF archived")
+                    if not dry_run:
+                        fs.reply(message_id, f"✅ 课程参考 PDF 已归档：books/{book_id}/original.pdf")
+                except Exception as exc:
+                    log(f"course PDF archive failed: {exc}")
+                    if not dry_run:
+                        fs.reply(message_id, f"⚠️ 课程 PDF 归档失败：{str(exc)[:180]}")
+                continue
             if ext not in MEDIA_EXTS:
-                continue  # PDF -> translation lane; other types -> ignored
+                continue  # 普通 PDF 走教材翻译 lane；其他类型忽略
             override = bool(pending)
             pending = {
                 "stage": "q1",

@@ -274,7 +274,7 @@ Q1_HINT = (
 )
 
 Q2_TEXT = (
-    "已记录：课程《{course}》讲次《{lecture}》。\\n"
+    "已记录：课程《{course}》讲次《{lecture}》。\n"
     "请回复本讲标题；不确定就回复 # 自动取名。"
 )
 
@@ -285,6 +285,24 @@ def is_board_batch_close(text: str) -> bool:
 
 def board_image_item(message_id: str, image_key: str) -> dict:
     return {"file_message_id": str(message_id), "file_key": str(image_key)}
+
+
+def extract_post_image_keys(content: dict) -> list[str]:
+    """Extract image_key values from Feishu rich-post content, preserving order."""
+    found: list[str] = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            if value.get("tag") == "img" and value.get("image_key"):
+                found.append(str(value["image_key"]))
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(content)
+    return list(dict.fromkeys(found))
 
 
 RUN_TEXT = (
@@ -356,11 +374,12 @@ def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) ->
     board_dir = lecture_dir / "board"
     board_dir.mkdir(parents=True, exist_ok=True)
     existing = [p for p in board_dir.iterdir() if p.is_file() and p.suffix.lower() in {".heic", ".jpg", ".jpeg", ".png"}]
+    key_suffix = hashlib.sha256(str(pending["file_key"]).encode("utf-8")).hexdigest()[:8]
+    target = board_dir / f"feishu-{pending['file_message_id']}-{key_suffix}{ext}"
+    if target.exists():
+        return str(target.relative_to(inbox_root))
     if len(existing) >= 9:
         raise RuntimeError("每讲最多接收 9 张板书照片")
-    target = board_dir / f"feishu-{pending['file_message_id']}{ext}"
-    if target.exists():
-        raise FileExistsError(f"板书文件已存在：{target.name}")
     target.write_bytes(payload)
 
     # A metadata comment makes lecture.yaml part of the push diff. The existing
@@ -620,7 +639,7 @@ def main() -> int:
                         fs.reply(message_id, "板书图片必须填写课程名和讲次名，请按【课程名 讲次名】回复。")
                     continue
                 pending["course"], pending["lecture"] = parsed
-                pending["stage"] = "q2"
+                pending["stage"] = "q1" if pending.get("kind") == "board_image" else "q2"
                 state_changed = True
                 course, lecture = effective_names(pending)
                 log("q1 ok: course/lecture recorded (auto parts allowed)")
@@ -642,9 +661,11 @@ def main() -> int:
                                 f"✅ 已归档本批 {len(saved)} 张板书图片。你可以继续发送同一讲的图片；全部发完后回复【结束板书上传】。",
                             )
                     except Exception as exc:
+                        pending["stage"] = "q1"
+                        state_changed = True
                         log(f"board image batch archive failed: {exc}")
                         if not dry_run:
-                            fs.reply(message_id, f"⚠️ 板书图片归档未完成：{str(exc)[:160]}。请重新回复课程名和讲次名重试。")
+                            fs.reply(message_id, f"⚠️ 板书图片归档未完成：{str(exc)[:160]}。请重新回复【课程名 讲次名】重试。")
                     continue
                 if not dry_run:
                     fs.reply(
@@ -697,38 +718,39 @@ def main() -> int:
             # stray text with nothing pending: stay silent
             continue
 
-        if msg_type == "image":
-            image_key = str(content.get("image_key", "") or "")
-            if not image_key:
-                log("image message without image_key; skipped")
+        if msg_type in {"image", "post"}:
+            image_keys = (
+                [str(content.get("image_key", "") or "")]
+                if msg_type == "image" else extract_post_image_keys(content)
+            )
+            image_keys = [key for key in image_keys if key]
+            if not image_keys:
+                log("image/post message without image_key; skipped")
                 continue
-            item = board_image_item(message_id, image_key)
+            incoming = [board_image_item(message_id, key) for key in image_keys]
             if pending and pending.get("kind") == "board_image":
                 if pending.get("stage") == "q1":
-                    pending.setdefault("images", []).append(item)
+                    pending.setdefault("images", []).extend(incoming)
                     state_changed = True
-                    log("input: board image added to pending batch")
+                    log(f"input: {len(incoming)} board image(s) added to pending batch")
                     if not dry_run:
                         fs.reply(message_id, f"已加入本批板书图片（当前 {len(pending['images'])} 张）；请一次性回复课程名和讲次名即可。")
                 elif pending.get("stage") == "board_batch":
+                    pending.setdefault("images", []).extend(incoming)
                     inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
                     try:
-                        one = {
-                            "course": pending.get("course", ""),
-                            "lecture": pending.get("lecture", ""),
-                            "file_message_id": message_id,
-                            "file_key": image_key,
-                        }
-                        rel = "" if dry_run else save_board_image(fs, one, "", inbox_root)
-                        pending["saved_count"] = int(pending.get("saved_count", 0)) + (0 if dry_run else 1)
+                        saved = [] if dry_run else save_board_images(fs, pending, inbox_root)
+                        pending["saved_count"] = int(pending.get("saved_count", 0)) + len(saved)
+                        pending["images"] = []
                         state_changed = True
-                        log("input: board image appended to active lecture batch")
+                        log(f"input: {len(saved)} board image(s) appended to active lecture batch")
                         if not dry_run:
-                            fs.reply(message_id, f"✅ 已加入本讲板书（累计 {pending['saved_count']} 张）：{rel}。继续发送即可，完成后回复【结束板书上传】。")
+                            fs.reply(message_id, f"✅ 已加入本讲板书图片（本次 {len(saved)} 张，累计 {pending['saved_count']} 张）。继续发送即可，完成后回复【结束板书上传】。")
                     except Exception as exc:
+                        state_changed = True
                         log(f"board image append failed: {exc}")
                         if not dry_run:
-                            fs.reply(message_id, f"⚠️ 这张图片未能归档：{str(exc)[:160]}")
+                            fs.reply(message_id, f"⚠️ 本批图片尚未全部归档：{str(exc)[:160]}。可以重新发送图片消息重试。")
                 continue
             if pending:
                 if not dry_run:
@@ -736,14 +758,15 @@ def main() -> int:
                 continue
             pending = {
                 "stage": "q1", "kind": "board_image",
-                "images": [item], "saved_count": 0,
+                "images": incoming, "saved_count": 0,
                 "source_message_id": message_id,
                 "asked_at": now_iso(),
             }
             state_changed = True
-            log("input: new board image batch")
+            log(f"input: new board image batch ({len(incoming)} image(s))")
             if not dry_run:
                 fs.reply(message_id, "✅ 已收到板书图片。你可以连续发送本讲的其他图片；发送完后，回复一次【课程名 讲次名】即可。")
+            continue
 
         if msg_type == "file":
             file_name = str(content.get("file_name", "") or "")

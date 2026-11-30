@@ -195,7 +195,29 @@ jobs:
             echo "No new course files."
             exit 0
           fi
-          BOOK_IDS=$(git -C course-inbox diff --cached --name-only | sed -nE 's#^books/([^/]+)/original[.]pdf$#\1#p' | sort -u | tr '\n' ' ')
+          BOOK_IDS=$(python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          changed = subprocess.check_output(
+              ["git", "-C", "course-inbox", "diff", "--cached", "--name-only"],
+              text=True,
+          ).splitlines()
+          book_ids = set()
+          for name in changed:
+              parts = name.split("/")
+              if len(parts) != 3 or parts[0] != "books" or parts[2] not in {"manifest.json", "original.pdf"}:
+                  continue
+              book_id = parts[1]
+              manifest_path = Path("course-inbox") / "books" / book_id / "manifest.json"
+              if not manifest_path.is_file():
+                  continue
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              status = (manifest.get("mineru") or {}).get("status")
+              if status in {"pending_local", "pending_quota"}:
+                  book_ids.add(book_id)
+          print(" ".join(sorted(book_ids)))
+          PY
+          )
           echo "book_ids=$BOOK_IDS" >> "$GITHUB_OUTPUT"
           git -C course-inbox commit -m "Feishu intake: add course materials"
           for attempt in 1 2 3; do

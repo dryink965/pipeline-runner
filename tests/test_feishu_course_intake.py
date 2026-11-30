@@ -147,9 +147,9 @@ class CourseIntakeTests(unittest.TestCase):
     def test_board_image_is_saved_and_metadata_is_touched(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            lecture = root / "inbox" / "最优化理论" / "第11讲"
+            lecture = root / "inbox" / "最优化理论" / "第11讲_稳定性分析"
             lecture.mkdir(parents=True)
-            (lecture / "audio.m4a").write_bytes(b"audio")
+            (lecture / "audio.mp3").write_bytes(b"audio")
             (lecture / "lecture.yaml").write_text(
                 "schema_version: 1\ncourse: 最优化理论\nlecture: 第11讲\n",
                 encoding="utf-8",
@@ -162,7 +162,7 @@ class CourseIntakeTests(unittest.TestCase):
                 "file_key": "img_test123",
             }
             relative = module.save_board_image(fs, pending, "板书", root)
-            self.assertEqual(relative, "inbox/最优化理论/第11讲/board/feishu-om_test123.png")
+            self.assertEqual(relative, "inbox/最优化理论/第11讲_稳定性分析/board/feishu-om_test123.png")
             self.assertTrue((root / relative).is_file())
             metadata = (lecture / "lecture.yaml").read_text(encoding="utf-8")
             self.assertIn("board:", metadata)
@@ -177,7 +177,7 @@ class CourseIntakeTests(unittest.TestCase):
             (lecture / "lecture.yaml").write_text("schema_version: 1\n", encoding="utf-8")
             fs = FakeFeishu(b"\x89PNG\r\n\x1a\nimage-data")
             pending = {"course": "course", "lecture": "lecture", "file_message_id": "m1", "file_key": "k1"}
-            with self.assertRaisesRegex(FileNotFoundError, "audio.m4a"):
+            with self.assertRaisesRegex(FileNotFoundError, "录音文件"):
                 module.save_board_image(fs, pending, "", root)
 
     def test_board_image_limit_is_nine(self):

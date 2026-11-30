@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -162,12 +163,59 @@ class CourseIntakeTests(unittest.TestCase):
                 "file_key": "img_test123",
             }
             relative = module.save_board_image(fs, pending, "板书", root)
-            self.assertEqual(relative, "inbox/最优化理论/第11讲_稳定性分析/board/feishu-om_test123.png")
+            suffix = hashlib.sha256(b"img_test123").hexdigest()[:8]
+            self.assertEqual(relative, f"inbox/最优化理论/第11讲_稳定性分析/board/feishu-om_test123-{suffix}.png")
             self.assertTrue((root / relative).is_file())
             metadata = (lecture / "lecture.yaml").read_text(encoding="utf-8")
             self.assertIn("board:", metadata)
             self.assertIn("Feishu board image update: om_test123", metadata)
             self.assertEqual(fs.assertions, ("om_test123", "img_test123", "image"))
+
+    def test_post_message_extracts_multiple_images_in_order(self):
+        content = {
+            "title": "",
+            "content": [
+                [{"tag": "text", "text": "板书"}, {"tag": "img", "image_key": "img_a"}],
+                [{"tag": "img", "image_key": "img_b"}, {"tag": "img", "image_key": "img_a"}],
+            ],
+        }
+        self.assertEqual(module.extract_post_image_keys(content), ["img_a", "img_b"])
+
+    def test_board_batch_saves_multiple_images_from_one_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lecture = root / "inbox" / "course" / "lecture"
+            lecture.mkdir(parents=True)
+            (lecture / "audio.mp3").write_bytes(b"audio")
+            (lecture / "lecture.yaml").write_text("schema_version: 1\n", encoding="utf-8")
+            class MultiFakeFeishu:
+                def download_resource(self, message_id, resource_key, resource_type):
+                    return b"\x89PNG\r\n\x1a\n" + resource_key.encode()
+            pending = {
+                "course": "course",
+                "lecture": "lecture",
+                "images": [
+                    module.board_image_item("om_same_message", "img_a"),
+                    module.board_image_item("om_same_message", "img_b"),
+                ],
+            }
+            saved = module.save_board_images(MultiFakeFeishu(), pending, root)
+            self.assertEqual(len(saved), 2)
+            self.assertNotEqual(saved[0], saved[1])
+            self.assertTrue(all((root / item).is_file() for item in saved))
+            # Retrying after an interrupted workflow must not duplicate the files.
+            self.assertEqual(module.save_board_images(MultiFakeFeishu(), pending, root), saved)
+            self.assertEqual(len(list((lecture / "board").glob("*.png"))), 2)
+
+    def test_board_image_prompt_does_not_ask_for_a_title(self):
+        prompt = module.q1_text("board_image", "板书图片", False)
+        self.assertIn("课程名 讲次名", prompt)
+        self.assertNotIn("本讲标题", prompt)
+
+    def test_board_batch_close_command(self):
+        self.assertTrue(module.is_board_batch_close(" 结束板书上传 "))
+        self.assertTrue(module.is_board_batch_close("板书上传完成"))
+        self.assertFalse(module.is_board_batch_close("第二讲：空间曲线"))
 
     def test_board_image_requires_existing_lecture_and_audio(self):
         with tempfile.TemporaryDirectory() as tmp:

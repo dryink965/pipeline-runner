@@ -121,6 +121,22 @@ class CourseIntakeTests(unittest.TestCase):
         self.assertFalse(is_pdf)
         self.assertIsNone(next_marker)
 
+    def test_course_pdf_routing_uses_captured_one_shot_marker(self):
+        marker = {"message_id": "note", "create_time": "1000"}
+        is_marker, tagged_pdf, next_marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "pdf", "msg_type": "file", "create_time": "1001"},
+            {"file_name": "unchanged-name.pdf"},
+        )
+        self.assertFalse(is_marker)
+        self.assertTrue(tagged_pdf)
+        self.assertIsNone(next_marker)
+        self.assertTrue(module.is_course_reference_pdf("unchanged-name.pdf", tagged_pdf))
+        self.assertTrue(module.is_course_reference_pdf("课程_讲义.pdf"))
+        self.assertTrue(module.is_course_reference_pdf("course_notes.pdf"))
+        self.assertFalse(module.is_course_reference_pdf("unchanged-name.pdf"))
+        self.assertFalse(module.is_course_reference_pdf("course_notes.docx", True))
+
     def test_bilibili_url_detection(self):
         self.assertEqual(
             module.find_bilibili_url("课程链接 https://www.bilibili.com/video/BV123"),

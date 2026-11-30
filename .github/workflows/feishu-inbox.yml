@@ -102,9 +102,9 @@ jobs:
       - name: Preflight
         id: preflight
         run: |
-          if [ -z "$RUNNER_PAT" ] || [ -z "$FEISHU_APP_ID" ] || [ -z "$FEISHU_APP_SECRET" ]; then
+          if [ -z "$RUNNER_PAT" ] || [ -z "$INBOX_TOKEN" ] || [ -z "$FEISHU_APP_ID" ] || [ -z "$FEISHU_APP_SECRET" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::runner secrets are not configured yet; skipping this cycle's work."
+            echo "::notice::runner/course inbox/Feishu secrets are not configured yet; skipping this cycle's work."
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
@@ -176,12 +176,12 @@ jobs:
           set -euo pipefail
           git -C course-inbox config user.name "course-inbox[bot]"
           git -C course-inbox config user.email "course-inbox[bot]@users.noreply.github.com"
-          git -C course-inbox add inbox/
+          git -C course-inbox add inbox/ books/
           if git -C course-inbox diff --cached --quiet; then
             echo "No new course files."
             exit 0
           fi
-          git -C course-inbox commit -m "Feishu intake: add course board images"
+          git -C course-inbox commit -m "Feishu intake: add course materials"
           for attempt in 1 2 3; do
             git -C course-inbox fetch origin main
             if git -C course-inbox rebase origin/main; then

@@ -425,7 +425,10 @@ def main() -> int:
 
     if state.get("last_create_time") is None:
         # Bootstrap: never interrogate the user about old history.
-        newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
+        newest = max(
+            (int(m.get("create_time", "0")) for m in messages),
+            default=int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000),
+        )
         state["last_create_time"] = str(newest)
         state["last_message_ids"] = [
             str(m.get("message_id", ""))

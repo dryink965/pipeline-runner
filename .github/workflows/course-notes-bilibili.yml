@@ -201,7 +201,8 @@ jobs:
           api_ok=0
           python3 - "$DEST" "$TITLE_FILE" <<'PY' > "$RUNNER_TEMP/apidl.log" 2>&1 && api_ok=1
           # Bilibili API-only audio download (no www.bilibili.com webpage request).
-          # Usage: python _bili-api-dl.py <dest_dir> <title_out_file>   (env: BILIBILI_URL)
+          # Ladder logic: each endpoint tries multiple header combos; a Referer header on
+          # view/nav triggers risk-control 412, so Referer is only used for playurl/CDN.
           import base64, hashlib, json, os, random, re, string, sys, time, urllib.parse, urllib.request, uuid
           from pathlib import Path
 
@@ -220,30 +221,67 @@ jobs:
                        36, 20, 34, 44, 52]
 
 
-          def fetch(url_, headers=None, timeout=40):
-              h = {"User-Agent": UA}
-              if headers:
-                  h.update(headers)
-              return urllib.request.urlopen(urllib.request.Request(url_, headers=h), timeout=timeout)
+          def get_json(url_, headers, timeout=40):
+              req = urllib.request.Request(url_, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, json.load(r), None
+              except urllib.error.HTTPError as e:
+                  body = ""
+                  try:
+                      body = e.read(200).decode("utf-8", "replace")
+                  except Exception:
+                      pass
+                  return e.code, {}, f"HTTP {e.code} {body[:80]}"
+              except Exception as e:
+                  return -1, {}, f"{type(e).__name__}: {e}"
 
 
-          def plain_json(url_):
-              return json.load(fetch(url_))
+          def ladder(name, url_, combos, need_code_zero=True):
+              for i, hdrs in enumerate(combos, 1):
+                  s, j, err = get_json(url_, hdrs)
+                  code = j.get("code")
+                  print(f"NOTE {name} try{i} status={s} code={code}" + (f" err={err}" if err else ""))
+                  if s == 200 and (code == 0 or not need_code_zero):
+                      return j
+              raise SystemExit(f"ERR {name}: all combos failed")
 
 
+          # --- buvid3: prefer the real one seeded by the resolve step, else finger/spi ---
+          b3 = ""
+          ck = os.environ.get("BILI_COOKIE_FILE", "")
+          if ck and os.path.isfile(ck):
+              txt = open(ck, encoding="utf-8", errors="replace").read()
+              m2 = re.search(r"buvid3\s+(\S+)", txt)
+              if m2:
+                  b3 = m2.group(1)
+          if b3:
+              print("NOTE buvid3 from cookie file")
+          else:
+              s, j, err = get_json("https://api.bilibili.com/x/frontend/finger/spi",
+                                   {"User-Agent": UA, "Referer": "https://www.bilibili.com/"})
+              b3 = ((j.get("data") or {}).get("b_3") or "") if s == 200 else ""
+              print(f"NOTE finger/spi buvid3={'yes' if b3 else 'no'}")
+          if not b3:
+              b3 = f"{uuid.uuid4()}infoc"
+              print("NOTE buvid3 fabricated")
+
+          H_UA = {"User-Agent": UA}
+          H_UA_B = {"User-Agent": UA, "Cookie": f"buvid3={b3}"}
+          H_UA_R = {"User-Agent": UA, "Referer": "https://www.bilibili.com/", "Cookie": f"buvid3={b3}"}
+
+          # --- BV + page from url ---
           m = re.search(r"BV[0-9A-Za-z]{8,12}", url)
           if not m:
-              raise SystemExit("no BV id in url")
+              raise SystemExit("ERR no BV id in url")
           bvid = m.group(0)
-          qs = urllib.parse.urlparse(url).query
           page = 1
-          for part_ in qs.split("&"):
+          for part_ in urllib.parse.urlparse(url).query.split("&"):
               if part_.startswith("p="):
                   page = int(part_[2:] or 1)
 
-          view = plain_json(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}")
-          if view.get("code") != 0:
-              raise SystemExit(f"view api code {view.get('code')}")
+          # --- view api (ladder: UA first, then UA+buvid3; never Referer) ---
+          view = ladder("view", f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}", [H_UA, H_UA_B])
           data = view["data"]
           pages = data.get("pages") or [{}]
           pg = next((p for p in pages if p.get("page") == page), pages[0])
@@ -251,7 +289,8 @@ jobs:
           part_title = (pg.get("part") or data.get("title") or bvid).replace("\r", " ").replace("\n", " ").strip()
           print(f"NOTE view ok cid={cid} dur={pg.get('duration')}s page={page}")
 
-          nav = plain_json("https://api.bilibili.com/x/web-interface/nav")
+          # --- wbi keys from nav (anonymous nav returns code -101, that is fine) ---
+          nav = ladder("nav", "https://api.bilibili.com/x/web-interface/nav", [H_UA, H_UA_B], need_code_zero=False)
           w = (nav.get("data") or {}).get("wbi_img") or {}
           lookup = "".join(u.rsplit("/", 1)[1].split(".")[0] for u in (w.get("img_url", "a/x.1"), w.get("sub_url", "b/y.1")))
           mixin_key = "".join(lookup[i] for i in MIXIN_TAB)[:32]
@@ -276,28 +315,24 @@ jobs:
               }
 
 
+          # --- playurl (wbi-signed, anonymous try_look; ladder over header combos) ---
           params = {"bvid": bvid, "cid": str(cid), "fnval": "4048", "try_look": "1", **dm_params()}
           params["wts"] = str(round(time.time()))
           params = {k: "".join(c for c in str(v) if c not in "!'()*") for k, v in sorted(params.items())}
           query = urllib.parse.urlencode(params)
           w_rid = hashlib.md5(f"{query}{mixin_key}".encode()).hexdigest()
-          play = json.load(fetch(
-              f"https://api.bilibili.com/x/player/wbi/playurl?{query}&w_rid={w_rid}",
-              headers={"User-Agent": UA, "Referer": "https://www.bilibili.com/",
-                       "Cookie": f"buvid3={uuid.uuid4()}infoc"}))
-          if play.get("code") != 0:
-              raise SystemExit(f"playurl code {play.get('code')} {str(play.get('message'))[:60]}")
+          play = ladder("playurl", f"https://api.bilibili.com/x/player/wbi/playurl?{query}&w_rid={w_rid}",
+                        [H_UA_R, H_UA_B, H_UA])
           dash = ((play.get("data") or {}).get("dash") or {})
           audios = dash.get("audio") or []
           if not audios:
-              raise SystemExit("playurl returned no dash audio")
+              raise SystemExit("ERR playurl returned no dash audio")
           low = min(audios, key=lambda a: a["id"])
           candidates = [low["base_url"]] + list(low.get("backup_url") or [])
-          headers = {"User-Agent": UA, "Referer": "https://www.bilibili.com/"}
           last_err = None
-          for cand in candidates:
+          for i, cand in enumerate(candidates, 1):
               try:
-                  req = urllib.request.Request(cand, headers=headers)
+                  req = urllib.request.Request(cand, headers={"User-Agent": UA, "Referer": "https://www.bilibili.com/"})
                   with urllib.request.urlopen(req, timeout=900) as resp, open(dest / "source.m4s", "wb") as fh:
                       total = 0
                       while True:
@@ -307,17 +342,19 @@ jobs:
                           fh.write(chunk)
                           total += len(chunk)
                   if total < 1 << 20:
-                      raise SystemExit(f"download too small: {total} bytes")
+                      raise SystemExit(f"ERR download too small: {total} bytes")
                   print(f"OK audio id={low['id']} bytes={total}")
                   with open(title_file, "w", encoding="utf-8") as fh:
                       fh.write(part_title + "\n")
                   sys.exit(0)
+              except SystemExit:
+                  raise
               except Exception as exc:
-                  last_err = exc
-                  print(f"NOTE cdn candidate failed: {type(exc).__name__}: {exc}")
-          raise SystemExit(f"all CDN candidates failed: {last_err}")
+                  last_err = f"{type(exc).__name__}: {exc}"
+                  print(f"NOTE cdn try{i} failed: {last_err}")
+          raise SystemExit(f"ERR all CDN candidates failed: {last_err}")
           PY
-          grep -aE '^(OK|ERR|NOTE|Traceback)' "$RUNNER_TEMP/apidl.log" | tail -4 || true
+          tail -30 "$RUNNER_TEMP/apidl.log" || true
           if [ "$api_ok" -ne 1 ]; then
             echo "::warning::API download path failed; falling back to yt-dlp"
             YTDLP_ARGS=(--no-playlist --no-warnings -f "bestaudio/best")

@@ -41,7 +41,7 @@ class CourseIntakeTests(unittest.TestCase):
                 "schema_version: 1\ncourse: 最优化理论\nlecture: 第11讲\n",
                 encoding="utf-8",
             )
-            fs = FakeFeishu(b"\\x89PNG\\r\\n\\x1a\\nimage-data")
+            fs = FakeFeishu(b"\x89PNG\r\n\x1a\nimage-data")
             pending = {
                 "course": "最优化理论",
                 "lecture": "第11讲",
@@ -62,7 +62,7 @@ class CourseIntakeTests(unittest.TestCase):
             lecture = root / "inbox" / "course" / "lecture"
             lecture.mkdir(parents=True)
             (lecture / "lecture.yaml").write_text("schema_version: 1\n", encoding="utf-8")
-            fs = FakeFeishu(b"\\x89PNG\\r\\n\\x1a\\nimage-data")
+            fs = FakeFeishu(b"\x89PNG\r\n\x1a\nimage-data")
             pending = {"course": "course", "lecture": "lecture", "file_message_id": "m1", "file_key": "k1"}
             with self.assertRaisesRegex(FileNotFoundError, "audio.m4a"):
                 module.save_board_image(fs, pending, "", root)
@@ -77,7 +77,7 @@ class CourseIntakeTests(unittest.TestCase):
             (lecture / "lecture.yaml").write_text("board:\n  photos: board/\n", encoding="utf-8")
             for i in range(9):
                 (board / f"existing-{i}.jpg").write_bytes(b"x")
-            fs = FakeFeishu(b"\\x89PNG\\r\\n\\x1a\\nimage-data")
+            fs = FakeFeishu(b"\x89PNG\r\n\x1a\nimage-data")
             pending = {"course": "course", "lecture": "lecture", "file_message_id": "m10", "file_key": "k10"}
             with self.assertRaisesRegex(RuntimeError, "最多接收 9 张"):
                 module.save_board_image(fs, pending, "", root)

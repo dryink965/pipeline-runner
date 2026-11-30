@@ -682,16 +682,24 @@ def main() -> int:
                 course, lecture = effective_names(pending)
                 log(f"q2 answered: title auto={not title}")
                 if pending["kind"] == "board_image":
-                    # Backward compatibility for a state created by the old title prompt.
-                    pending["stage"] = "board_batch"
+                    # Backward compatibility: finish a legacy pending image without a title.
                     pending["images"] = pending.get("images") or (
                         [board_image_item(pending["file_message_id"], pending["file_key"])]
                         if pending.get("file_message_id") else []
                     )
-                    pending["saved_count"] = int(pending.get("saved_count", 0))
-                    state_changed = True
-                    if not dry_run:
-                        fs.reply(message_id, "板书图片不需要单独标题。我会按现有课程和讲次归档；继续发送图片，完成后回复【结束板书上传】。")
+                    inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
+                    try:
+                        saved = [] if dry_run else save_board_images(fs, pending, inbox_root)
+                        pending["saved_count"] = int(pending.get("saved_count", 0)) + len(saved)
+                        pending["images"] = []
+                        pending["stage"] = "board_batch"
+                        state_changed = True
+                        if not dry_run:
+                            fs.reply(message_id, f"✅ 已归档 {len(saved)} 张板书图片。继续发送同一讲的图片，完成后回复【结束板书上传】。")
+                    except Exception as exc:
+                        log(f"legacy board image archive failed: {exc}")
+                        if not dry_run:
+                            fs.reply(message_id, f"⚠️ 板书图片归档失败：{str(exc)[:160]}")
                     continue
                 if dry_run:
                     log("dry-run: dispatch skipped")

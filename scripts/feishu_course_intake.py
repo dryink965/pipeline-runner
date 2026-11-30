@@ -181,6 +181,12 @@ class Feishu:
                 break
         return out
 
+    def download_resource(self, message_id: str, resource_key: str, resource_type: str) -> bytes:
+        return self._request(
+            f"/im/v1/messages/{message_id}/resources/{resource_key}",
+            params=f"type={resource_type}", raw=True,
+        )
+
     def reply(self, message_id: str, text: str) -> None:
         try:
             self._request(
@@ -231,7 +237,9 @@ def sanitize_slug(name: str) -> str:
 
 def q1_text(kind: str, file_name: str, override: bool) -> str:
     head = "✅ 已收到新的" if override else "✅ 已收到"
-    what = "B站链接" if kind == "bilibili" else f"录音《{file_name}》"
+    what = ("B站链接" if kind == "bilibili" else
+            f"板书图片《{file_name}》" if kind == "board_image" else
+            f"录音《{file_name}》")
     return (
         f"{head}{what}。\n"
         "请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）。\n"
@@ -264,11 +272,50 @@ def effective_names(pending: dict) -> tuple[str, str]:
     return course, lecture
 
 
+def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) -> str:
+    course = sanitize_slug(pending.get("course", ""))
+    lecture = sanitize_slug(pending.get("lecture", ""))
+    if not course or not lecture:
+        raise ValueError("课程名和讲次名不能为空；板书图片必须明确归属")
+    payload = fs.download_resource(pending["file_message_id"], pending["file_key"], "image")
+    if not payload:
+        raise RuntimeError("飞书返回了空图片")
+    if payload.startswith(b"\\xff\\xd8\\xff"):
+        ext = ".jpg"
+    elif payload.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+        ext = ".png"
+    elif payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        ext = ".webp"
+    elif payload[4:12] in (b"ftypheic", b"ftypheix", b"ftyphevc", b"ftypmif1"):
+        ext = ".heic"
+    else:
+        raise RuntimeError("无法识别板书图片格式（仅接受 JPEG/PNG/WebP/HEIC）")
+    board_dir = inbox_root / "inbox" / course / lecture / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    target = board_dir / f"feishu-{pending['file_message_id']}{ext}"
+    if target.exists():
+        raise FileExistsError(f"板书文件已存在：{target.name}")
+    target.write_bytes(payload)
+    lecture_dir = board_dir.parent
+    meta = lecture_dir / "lecture.yaml"
+    if not meta.exists():
+        safe_title = (title or lecture).replace("\\", " ").replace('"', "'").strip()
+        meta.write_text(
+            "schema_version: 1\\n"
+            f"course: {course}\\nlecture: {lecture}\\n"
+            f'title: "{safe_title}"\\n'
+            "source:\\n  type: recording\\n  files: [audio.m4a]\\n"
+            "board:\\n  photos: board/\\n  caption_model: auto\\n",
+            encoding="utf-8",
+        )
+    return str(target.relative_to(inbox_root))
+
+
 def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
     inputs: dict = {"course_name": "", "lecture_title": title}
     if pending["kind"] == "bilibili":
         inputs["bilibili_url"] = pending["bilibili_url"]
-    else:
+    elif pending["kind"] == "recording":
         inputs["feishu_message_id"] = pending["file_message_id"]
         inputs["feishu_file_key"] = pending["file_key"]
         inputs["feishu_file_name"] = pending["file_name"]
@@ -374,6 +421,18 @@ def main() -> int:
                 pending["title"] = title
                 course, lecture = effective_names(pending)
                 log(f"q2 answered: title auto={not title}")
+                if pending["kind"] == "board_image":
+                    inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
+                    if not inbox_root.is_dir():
+                        raise RuntimeError("课程收件箱未检出；无法保存板书图片")
+                    if dry_run:
+                        log("dry-run: board image download and write skipped")
+                    else:
+                        rel = save_board_image(fs, pending, title, inbox_root)
+                        fs.reply(message_id, f"✅ 板书图片已归档：{rel}")
+                    pending = None
+                    state_changed = True
+                    continue
                 if dry_run:
                     log("dry-run: dispatch skipped")
                     pending = None
@@ -397,6 +456,24 @@ def main() -> int:
                 state_changed = True
                 continue
             # stray text with nothing pending: stay silent
+            continue
+
+        if msg_type == "image":
+            image_key = str(content.get("image_key", "") or "")
+            if not image_key:
+                log("image message without image_key; skipped")
+                continue
+            override = bool(pending)
+            pending = {
+                "stage": "q1", "kind": "board_image",
+                "file_message_id": message_id, "file_key": image_key,
+                "file_name": "板书图片", "source_message_id": message_id,
+                "asked_at": now_iso(),
+            }
+            state_changed = True
+            log("input: board image" + (" (override)" if override else ""))
+            if not dry_run:
+                fs.reply(message_id, q1_text("board_image", "板书图片", override))
             continue
 
         if msg_type == "file":

@@ -211,11 +211,14 @@ def parse_course_lecture(text: str) -> tuple[str, str] | None:
         return "", ""
     if len(tokens) == 2:
         course, lecture = tokens
-        for value in (course, lecture):
-            if is_auto(value):
-                continue
-            if value in {".", ".."} or "/" in value or "\\" in value:
-                return None
+        if is_auto(course):
+            course = ""
+        elif course in {".", ".."} or "/" in course or "\\" in course:
+            return None
+        if is_auto(lecture):
+            lecture = ""
+        elif lecture in {".", ".."} or "/" in lecture or "\\" in lecture:
+            return None
         return course, lecture
     return None
 

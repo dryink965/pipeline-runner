@@ -183,18 +183,19 @@ jobs:
         run: python3 runner-self/scripts/feishu_course_intake.py
 
       - name: Commit course inbox changes
+        id: commit_course
         if: steps.course_preflight.outputs.ready == 'true'
         run: |
           set -euo pipefail
           git -C course-inbox config user.name "course-inbox[bot]"
           git -C course-inbox config user.email "course-inbox[bot]@users.noreply.github.com"
-          git -C course-inbox add -A -- inbox books incoming
+          git -C course-inbox add -A -- inbox books incoming courses
           if git -C course-inbox diff --cached --quiet; then
             echo "book_ids=" >> "$GITHUB_OUTPUT"
             echo "No new course files."
             exit 0
           fi
-          BOOK_IDS=$(git -C course-inbox diff --cached --name-only | sed -nE 's#^books/([^/]+)/original[.]pdf$#\\1#p' | sort -u | tr '\\n' ' ')
+          BOOK_IDS=$(git -C course-inbox diff --cached --name-only | sed -nE 's#^books/([^/]+)/original[.]pdf$#\1#p' | sort -u | tr '\n' ' ')
           echo "book_ids=$BOOK_IDS" >> "$GITHUB_OUTPUT"
           git -C course-inbox commit -m "Feishu intake: add course materials"
           for attempt in 1 2 3; do
@@ -220,5 +221,5 @@ jobs:
           set -euo pipefail
           for book_id in $BOOK_IDS; do
             echo "Dispatching local MinerU parse for $book_id"
-            gh workflow run course-textbook-parse.yml --repo "$OWNER_REPO" --ref main -f "book_id=$book_id"
+            gh workflow run course-textbook-parse.yml --repo "dryink965/pipeline-runner" --ref main -f "book_id=$book_id"
           done

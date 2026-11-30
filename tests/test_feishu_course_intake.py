@@ -60,6 +60,27 @@ class CourseIntakeTests(unittest.TestCase):
         self.assertFalse(module.course_pdf_marker_is_fresh(marker, "1801001"))
         self.assertFalse(module.course_pdf_marker_is_fresh(marker, "999"))
 
+    def test_course_pdf_marker_is_cancelled_by_any_non_pdf_user_message(self):
+        marker = {"message_id": "note1", "create_time": "1000"}
+        self.assertFalse(
+            module.course_pdf_marker_applies_to_message(marker, "image", "", "1001")
+        )
+        self.assertFalse(
+            module.course_pdf_marker_applies_to_message(
+                marker, "file", "recording.mp4", "1001"
+            )
+        )
+        self.assertFalse(
+            module.course_pdf_marker_applies_to_message(
+                marker, "file", "notes.pdf", "1801001"
+            )
+        )
+        self.assertTrue(
+            module.course_pdf_marker_applies_to_message(
+                marker, "file", "notes.pdf", "1001"
+            )
+        )
+
     def test_bilibili_url_detection(self):
         self.assertEqual(
             module.find_bilibili_url("课程链接 https://www.bilibili.com/video/BV123"),

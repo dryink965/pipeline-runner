@@ -358,6 +358,20 @@ def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
     return True, ""
 
 
+def is_course_pdf_marker(text: str) -> bool:
+    return str(text or "").strip().lower() in {"课程_", "course_"}
+
+
+def course_pdf_marker_is_fresh(marker: dict | None, create_time: str | int) -> bool:
+    if not marker:
+        return False
+    try:
+        delta = int(create_time) - int(marker.get("create_time", 0))
+    except (TypeError, ValueError):
+        return False
+    return 0 <= delta <= 30 * 60 * 1000
+
+
 def select_new_user_messages(messages: list[dict], state: dict) -> tuple[list[dict], bool]:
     """Filter the inclusive, second-granularity Feishu query by millisecond watermark."""
     watermark = int(state.get("last_create_time") or 0)
@@ -441,6 +455,7 @@ def main() -> int:
         return 0
 
     pending = state.get("pending")
+    course_pdf_marker = state.get("course_pdf_marker")
     state_changed = cursor_migrated
 
     for msg in user_messages:
@@ -453,6 +468,19 @@ def main() -> int:
 
         if msg_type == "text":
             text = str(content.get("text", "") or "")
+            if is_course_pdf_marker(text):
+                course_pdf_marker = {
+                    "message_id": message_id,
+                    "create_time": str(msg.get("create_time", "0")),
+                }
+                state_changed = True
+                log("input: one-shot course PDF marker")
+                if not dry_run:
+                    fs.reply(message_id, "✅ 已识别为课程资料备注。请紧接着发送 PDF，无需修改文件名；该备注只对下一条 PDF 生效。")
+                continue
+            if course_pdf_marker:
+                course_pdf_marker = None
+                state_changed = True
             url = find_bilibili_url(text)
             if url:
                 override = bool(pending)
@@ -561,7 +589,17 @@ def main() -> int:
             file_name = str(content.get("file_name", "") or "")
             file_key = str(content.get("file_key", "") or "")
             ext = Path(file_name).suffix.lower()
-            if ext == ".pdf" and Path(file_name).stem.lower().startswith(("课程_", "course_")):
+            marked_course_pdf = (
+                ext == ".pdf"
+                and course_pdf_marker_is_fresh(course_pdf_marker, msg.get("create_time", "0"))
+            )
+            named_course_pdf = (
+                ext == ".pdf"
+                and Path(file_name).stem.lower().startswith(("课程_", "course_"))
+            )
+            if ext == ".pdf" and (named_course_pdf or marked_course_pdf):
+                course_pdf_marker = None
+                state_changed = True
                 try:
                     if not file_key:
                         raise RuntimeError("飞书文件消息缺少 file_key")
@@ -572,7 +610,9 @@ def main() -> int:
                         raise RuntimeError("课程 PDF 超过 100 MiB 上限")
                     stem = Path(file_name).stem
                     candidate = sanitize_slug(stem).lower().replace("_", "-")
-                    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", candidate):
+                    if marked_course_pdf:
+                        book_id = "course-book-" + hashlib.sha256(payload).hexdigest()[:12]
+                    elif re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", candidate):
                         book_id = candidate
                     else:
                         book_id = "course-book-" + hashlib.sha256(payload).hexdigest()[:12]
@@ -590,6 +630,9 @@ def main() -> int:
                     if not dry_run:
                         fs.reply(message_id, f"⚠️ 课程 PDF 归档失败：{str(exc)[:180]}")
                 continue
+            if course_pdf_marker:
+                course_pdf_marker = None
+                state_changed = True
             if ext not in MEDIA_EXTS:
                 continue  # 普通 PDF 走教材翻译 lane；其他类型忽略
             override = bool(pending)
@@ -613,6 +656,7 @@ def main() -> int:
 
     watermark_advanced = advance_message_watermark(messages, state)
     state["pending"] = pending
+    state["course_pdf_marker"] = course_pdf_marker
     if state_changed or watermark_advanced:
         state["updated_at"] = now_iso()
         log("state changed" if state_changed else "watermark advanced")

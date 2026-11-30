@@ -350,20 +350,20 @@ class BoardImageSourceError(ValueError):
 def _yaml_direct_child_scalar(content: str, section: str, key: str) -> str | None:
     """Read a generated lecture.yaml scalar without requiring a YAML dependency."""
     section_match = re.search(
-        rf"(?ms)^{re.escape(section)}:[ \\t]*\\r?\\n"
-        rf"((?:^[ \\t]+.*(?:\\r?\\n|$))*)",
+        rf"(?ms)^{re.escape(section)}:[ \t]*\r?\n"
+        rf"((?:^[ \t]+.*(?:\r?\n|$))*)",
         content,
     )
     if not section_match:
         return None
     child = re.search(
-        rf"(?m)^  {re.escape(key)}:[ \\t]*(.*?)[ \\t]*$",
+        rf"(?m)^  {re.escape(key)}:[ \t]*(.*?)[ \t]*$",
         section_match.group(1),
     )
     if not child:
         return None
     value = child.group(1).strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", "\\""}:
+    if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
         value = value[1:-1]
     return value or None
 

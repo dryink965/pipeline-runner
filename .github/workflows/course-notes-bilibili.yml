@@ -1,0 +1,486 @@
+name: Course notes pipeline (Bilibili E2E)
+
+# Runs the FULL course-notes pipeline on this PUBLIC repo's free runners:
+#   Bilibili download -> stage-0 ingest (normalize / part split / Groq ASR)
+#   -> lecture generation (chunk drafting -> global integration -> independent
+#   review, Zhipu free tier) -> XeLaTeX PDF -> publish to course-notes-site-v3
+#   (private repo, auth-gated website).
+#
+# Privacy discipline:
+#   - All verbose step output goes to $RUNNER_TEMP files; only error summary
+#     lines are echoed into these (public) logs. No lecture content is logged.
+#   - Raw audio, transcripts and lecture outputs live ONLY in the private
+#     repos (agent / inbox / site). Artifact uploads are intentionally omitted.
+#   - All pushes back to private repos use [skip ci] so no private-repo
+#     workflow consumes the private Actions minutes quota.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bilibili_url:
+        description: "Bilibili video URL (https://www.bilibili.com/video/BV...)"
+        required: true
+        type: string
+      course:
+        description: "Course slug under inbox/ (default: bilibili-import)"
+        required: false
+        default: ""
+        type: string
+      lecture:
+        description: "Lecture slug (default: derived from the video title)"
+        required: false
+        default: ""
+        type: string
+      course_name:
+        description: "Website display course name (optional, CJK allowed)"
+        required: false
+        default: ""
+        type: string
+      lecture_title:
+        description: "Website display lecture title (optional, default: video title)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: course-notes-bilibili
+  cancel-in-progress: false
+
+jobs:
+  bilibili-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out agent repo (full history for safe pushes)
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/private-course-notes-agent
+          token: ${{ secrets.AGENT_TOKEN }}
+          fetch-depth: 0
+
+      - name: Check out inbox repo
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/course-notes-inbox
+          token: ${{ secrets.INBOX_TOKEN }}
+          path: inbox-checkout
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg, yt-dlp and the pipeline package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install --quiet --disable-pip-version-check yt-dlp
+          python -m pip install --quiet -e ".[ingest]"
+
+      - name: Git identity for both checkouts
+        run: |
+          git config user.name "course-notes-runner"
+          git config user.email "course-notes-runner@users.noreply.github.com"
+          git -C inbox-checkout config user.name "course-notes-runner"
+          git -C inbox-checkout config user.email "course-notes-runner@users.noreply.github.com"
+
+      - name: Resolve course/lecture and fetch video title
+        env:
+          BILIBILI_URL: ${{ inputs.bilibili_url }}
+          INPUT_COURSE: ${{ inputs.course }}
+          INPUT_LECTURE: ${{ inputs.lecture }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import datetime, os, re, subprocess
+          url = os.environ["BILIBILI_URL"].strip()
+          if not re.match(r"^https?://", url):
+              raise SystemExit("bilibili_url must be an http(s) URL")
+          course = (os.environ.get("INPUT_COURSE") or "").strip() or "bilibili-import"
+          lecture = (os.environ.get("INPUT_LECTURE") or "").strip()
+          if course in {".", ".."} or "/" in course or "\\" in course:
+              raise SystemExit("invalid course slug")
+          if lecture and (lecture in {".", ".."} or "/" in lecture or "\\" in lecture):
+              raise SystemExit("invalid lecture slug")
+          proc = subprocess.run(
+              ["python", "-m", "yt_dlp", "--no-playlist", "--skip-download",
+               "--no-warnings", "--print", "title", url],
+              capture_output=True, text=True, timeout=120)
+          lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+          title = lines[-1] if lines else ""
+          if not lecture:
+              base = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-")[:48]
+              lecture = base or ("lecture-" + datetime.datetime.now().strftime("%Y%m%d-%H%M"))
+          print(f"course={course}")
+          print(f"lecture={lecture}")
+          safe_title = title.replace("\r", " ").replace("\n", " ").strip()
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"COURSE={course}\n")
+              fh.write(f"LECTURE={lecture}\n")
+              fh.write(f"VIDEO_TITLE={safe_title}\n")
+          PY
+
+      - name: Download Bilibili audio and encode to 64k mono mp3
+        env:
+          BILIBILI_URL: ${{ inputs.bilibili_url }}
+        run: |
+          set -e
+          DEST="inbox-checkout/inbox/${COURSE}/${LECTURE}"
+          mkdir -p "$DEST"
+          python -m yt_dlp --no-playlist --no-warnings \
+            -f "bestaudio/best" -o "$DEST/source.%(ext)s" "$BILIBILI_URL" \
+            > "$RUNNER_TEMP/ytdlp.log" 2>&1 || {
+              echo "::error::yt-dlp download failed; last lines:"; tail -4 "$RUNNER_TEMP/ytdlp.log"; exit 1; }
+          SRC=$(ls "$DEST"/source.* 2>/dev/null | head -n 1)
+          test -n "$SRC" || { echo "::error::no media downloaded"; exit 1; }
+          DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC")
+          echo "media: $(basename "$SRC") bytes=$(stat -c%s "$SRC") duration=${DUR}s"
+          python3 - "$DUR" <<'PY'
+          import sys
+          dur = float(sys.argv[1])
+          if dur > 12240:
+              raise SystemExit(f"duration {dur/3600:.1f}h exceeds the git blob budget (~3.4h at 64 kbps); split the source first")
+          print(f"duration ok: {dur/3600:.2f}h")
+          PY
+          ffmpeg -y -v error -i "$SRC" -vn -ac 1 -ar 44100 -b:a 64k "$DEST/audio.mp3"
+          rm -f "$SRC"
+          test -s "$DEST/audio.mp3" || { echo "::error::audio encode failed"; exit 1; }
+          echo "encoded audio.mp3 bytes=$(stat -c%s "$DEST/audio.mp3")"
+
+      - name: Write lecture.yaml
+        env:
+          BILIBILI_URL: ${{ inputs.bilibili_url }}
+        run: |
+          python3 - <<'PY'
+          import datetime, os
+          from pathlib import Path
+          import yaml
+          dest = Path("inbox-checkout") / "inbox" / os.environ["COURSE"] / os.environ["LECTURE"]
+          spec = {
+              "schema_version": 1,
+              "course": os.environ["COURSE"],
+              "lecture": os.environ["LECTURE"],
+              "title": os.environ.get("VIDEO_TITLE") or os.environ["LECTURE"],
+              "date": datetime.date.today().isoformat(),
+              "source": {
+                  "type": "bilibili",
+                  "url": os.environ["BILIBILI_URL"].strip(),
+                  "files": ["audio.mp3"],
+              },
+              "site": {"source_type": "B站视频"},
+              "asr": {"provider": "auto", "language": "zh"},
+              "parts": {"target_minutes": 40, "max_mib": 25, "kbps": 64, "encode": "always"},
+          }
+          (dest / "lecture.yaml").write_text(
+              yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8")
+          print("lecture.yaml written (schema/course/lecture/title/date/source/site/asr/parts)")
+          PY
+
+      - name: Commit raw audio to inbox ([skip ci] keeps private workflows idle)
+        env:
+          INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
+        run: |
+          set -e
+          cd inbox-checkout
+          git add "inbox/${COURSE}/${LECTURE}"
+          if git diff --cached --quiet; then
+            echo "inbox already contains this lecture; nothing to commit"
+          else
+            git commit -m "ingest: bilibili lecture ${COURSE}/${LECTURE} [skip ci]"
+            git push "https://x-access-token:${INBOX_TOKEN}@github.com/dryink965/course-notes-inbox.git" HEAD:main
+            echo "raw audio archived to the private inbox repo"
+          fi
+
+      - name: Stage-0 ingest (normalize, part split, Groq ASR) with quota-aware retries
+        id: stage0
+        env:
+          INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
+          INBOX_PATH: ${{ github.workspace }}/inbox-checkout
+          AGENT_PUSH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+          AGENT_DISPATCH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          set +e
+          rc=1
+          for attempt in 1 2 3 4 5 6 7 8; do
+            echo "stage0 attempt ${attempt}/8"
+            course-notes ingest --profile actions --from-inbox "${COURSE}/${LECTURE}" --push \
+              > "$RUNNER_TEMP/stage0-${attempt}.log" 2>&1
+            rc=$?
+            if [ $rc -eq 0 ]; then
+              echo "stage0 completed on attempt ${attempt}"
+              break
+            fi
+            echo "::error::stage0 attempt ${attempt} failed (rc=${rc}); error lines:"
+            grep -aiE "error|traceback|exception|failed|429|401" "$RUNNER_TEMP/stage0-${attempt}.log" | tail -6 || true
+            if [ "$attempt" -lt 8 ]; then
+              sleep 600
+            fi
+          done
+          if [ $rc -ne 0 ]; then
+            echo "::error::stage0 did not complete after retries"
+            exit 1
+          fi
+
+      - name: Generate lecture (chunk drafting -> global integration -> independent review)
+        id: generate
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_PROVIDER: Zhipu
+          LLM_API_BASE_URL: https://open.bigmodel.cn/api/paas/v4
+          LLM_MODEL: glm-4.7-flash
+          OPENAI_TIMEOUT_SECONDS: "300"
+          OPENAI_MAX_RETRIES: "5"
+        run: |
+          set +e
+          python -m core.cli generate-lecture \
+            --input "inputs/${COURSE}/${LECTURE}/transcript_p1.srt" \
+            --output-dir outputs \
+            --course "$COURSE" \
+            --lecture "$LECTURE" \
+            > "$RUNNER_TEMP/generate.log" 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "::error::generate failed (rc=${rc}); error lines:"
+            grep -aiE "error|traceback|exception|invalid|failed" "$RUNNER_TEMP/generate.log" | tail -8 || true
+            exit 1
+          fi
+          echo "generate OK"
+
+      - name: Install XeLaTeX and CJK fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends texlive-xetex texlive-luatex texlive-lang-chinese texlive-latex-extra texlive-fonts-recommended texlive-fonts-extra texlive-bibtex-extra fonts-lmodern fonts-noto-cjk ffmpeg
+
+      - name: Register vendored TeX Gyre fonts
+        run: |
+          sudo mkdir -p /usr/share/texmf/fonts/opentype/public/tex-gyre-x
+          sudo install -m 0644 assets/fonts/*.otf /usr/share/texmf/fonts/opentype/public/tex-gyre-x/
+          sudo mktexlsr
+          kpsewhich TeXGyreTermesX-Regular.otf
+          kpsewhich texgyreheros-regular.otf
+
+      - name: Compile PDF with XeLaTeX
+        id: compile-pdf
+        continue-on-error: true
+        run: |
+          OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
+          command -v xelatex
+          set -o pipefail
+          xelatex -interaction=nonstopmode -halt-on-error -output-directory="$OUTPUT_DIR" "$OUTPUT_DIR/lecture.tex" \
+            > "$RUNNER_TEMP/xelatex1.log" 2>&1 || {
+              echo "::error::xelatex pass 1 failed:"; grep -a "^!" "$RUNNER_TEMP/xelatex1.log" | tail -8 || true; exit 1; }
+          xelatex -interaction=nonstopmode -halt-on-error -output-directory="$OUTPUT_DIR" "$OUTPUT_DIR/lecture.tex" \
+            > "$RUNNER_TEMP/xelatex2.log" 2>&1 || {
+              echo "::error::xelatex pass 2 failed:"; grep -a "^!" "$RUNNER_TEMP/xelatex2.log" | tail -8 || true; exit 1; }
+          test -s "$OUTPUT_DIR/lecture.pdf"
+          head -c 5 "$OUTPUT_DIR/lecture.pdf" | grep -q '%PDF-'
+          python -m core.notes.validate_pdf \
+            --pdf "$OUTPUT_DIR/lecture.pdf" \
+            --ir "$OUTPUT_DIR/lecture.ir.json" \
+            --latex-log "$RUNNER_TEMP/xelatex2.log" \
+            > "$RUNNER_TEMP/validate-pdf.log" 2>&1 || {
+              echo "::error::PDF validation failed:"; tail -6 "$RUNNER_TEMP/validate-pdf.log"; exit 1; }
+          echo "PDF compiled and validated"
+
+      - name: Add PDF to V3 site bundle
+        id: attach-pdf
+        if: steps.compile-pdf.outcome == 'success'
+        continue-on-error: true
+        run: |
+          OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
+          export OUTPUT_DIR
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from core.notes.web_compiler import attach_pdf_to_bundle
+          ir_path = Path(os.environ["OUTPUT_DIR"]) / "lecture.ir.json"
+          ir = json.loads(ir_path.read_text(encoding="utf-8"))
+          print("Added V3 PDF:", attach_pdf_to_bundle(ir, Path(os.environ["OUTPUT_DIR"])))
+          PY
+
+      - name: Write run metadata
+        id: metadata
+        if: always()
+        env:
+          GENERATE_OUTCOME: ${{ steps.generate.outcome }}
+          PDF_OUTCOME: ${{ steps.compile-pdf.outcome }}
+          ATTACH_PDF_OUTCOME: ${{ steps.attach-pdf.outcome }}
+          MODEL: glm-4.7-flash
+          API_BASE_URL: https://open.bigmodel.cn/api/paas/v4
+          PROVIDER: Zhipu
+        run: |
+          export INPUT_PATH="inputs/${COURSE}/${LECTURE}/transcript_p1.srt"
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          from datetime import datetime, timezone
+          from pathlib import Path
+          input_path = Path(os.environ["INPUT_PATH"])
+          input_paths = [input_path]
+          if re.fullmatch(r"transcript_p\d+", input_path.stem, re.IGNORECASE):
+              input_paths = sorted(
+                  [
+                      path for path in input_path.parent.glob("transcript_p*.srt")
+                      if re.fullmatch(r"transcript_p\d+", path.stem, re.IGNORECASE)
+                  ],
+                  key=lambda path: int(re.fullmatch(r"transcript_p(\d+)", path.stem, re.IGNORECASE).group(1)),
+              )
+          output_dir = Path("outputs") / input_path.relative_to("inputs").parent
+          output_dir.mkdir(parents=True, exist_ok=True)
+          transcript = output_dir / "transcript.txt"
+          ir_path = output_dir / "lecture.ir.json"
+          ir = json.loads(ir_path.read_text(encoding="utf-8")) if ir_path.is_file() else {}
+          pdf_path = output_dir / "lecture.pdf"
+          generation_ok = os.environ.get("GENERATE_OUTCOME") == "success"
+          pdf_file_present = pdf_path.is_file() and pdf_path.stat().st_size > 0
+          pdf_validated = os.environ.get("PDF_OUTCOME") == "success" and pdf_file_present
+          from core.notes.web_compiler import _slug
+          bundle_pdf = output_dir / "v3-site-bundle" / "items" / _slug(os.environ["COURSE"]) / _slug(os.environ["LECTURE"]) / "notes.pdf"
+          pdf_attached = (
+              os.environ.get("ATTACH_PDF_OUTCOME") == "success"
+              and bundle_pdf.is_file() and bundle_pdf.stat().st_size > 0
+          )
+          pdf_ok = pdf_validated and pdf_attached
+          publication_status = (
+              "failed_no_preview" if not generation_ok or not ir_path.is_file()
+              else "partial_review" if ir.get("publication_status") == "partial_review" or not pdf_ok
+              else "complete"
+          )
+          review = ir.get("review") if isinstance(ir.get("review"), dict) else {}
+          if not pdf_ok and generation_ok:
+              review = {
+                  **review,
+                  "failed_stage": review.get("failed_stage") or "pdf_compilation",
+                  "message": review.get("message") or "PDF compilation or validation did not pass; web draft is available for preview but there is no validated PDF.",
+              }
+          metadata = {
+              "schema_version": 2,
+              "status": "lecture_package_generated" if publication_status == "complete" else publication_status,
+              "publication_status": publication_status,
+              "review": review,
+              "completed_stages": {
+                  "transcript": transcript.is_file(),
+                  "chunk_drafting": bool(list((output_dir / ".cache").glob("chunk-*.json"))),
+                  "global_integration": bool(ir_path.is_file()) and (ir.get("review") or {}).get("failed_stage") != "global_integration",
+                  "independent_review": (ir.get("review") or {}).get("status") in {"passed", "needs_revision"},
+                  "review_passed": (ir.get("review") or {}).get("status") == "passed",
+                  "pdf_rendering": pdf_file_present,
+                  "pdf_validation": pdf_validated,
+                  "pdf_bundle_attachment": pdf_attached,
+              },
+              "missing_outputs": [
+                  name for name, exists in {
+                      "lecture.ir.json": ir_path.is_file(),
+                      "lecture.tex": (output_dir / "lecture.tex").is_file(),
+                      "lecture.pdf": pdf_file_present,
+                      "validated_lecture.pdf": pdf_validated,
+                      "v3-site-bundle/notes.pdf": pdf_attached,
+                      "v3-site-bundle": (output_dir / "v3-site-bundle" / "catalog.fragment.json").is_file(),
+                  }.items() if not exists
+              ],
+              "course": os.environ["COURSE"],
+              "lecture": os.environ["LECTURE"],
+              "input": {
+                  "path": str(input_path),
+                  "size_bytes": input_path.stat().st_size,
+                  "sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
+              },
+              "inputs": [
+                  {
+                      "path": str(path),
+                      "size_bytes": path.stat().st_size,
+                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                  }
+                  for path in input_paths
+              ],
+              "transcript": {
+                  "path": str(transcript),
+                  "size_bytes": transcript.stat().st_size if transcript.is_file() else 0,
+              },
+              "model": os.environ.get("MODEL", ""),
+              "provider": os.environ.get("PROVIDER", ""),
+              "api_base_url": os.environ.get("API_BASE_URL", "").rstrip("/"),
+              "workflow": {
+                  "run_id": os.environ["GITHUB_RUN_ID"],
+                  "run_number": os.environ["GITHUB_RUN_NUMBER"],
+                  "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                  "repository": os.environ["GITHUB_REPOSITORY"],
+                  "ref": os.environ["GITHUB_REF"],
+                  "commit_sha": os.environ["GITHUB_SHA"],
+              },
+              "created_at": datetime.now(timezone.utc).isoformat(),
+          }
+          path = output_dir / "meta.json"
+          path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote package metadata: {path}")
+          PY
+
+      - name: Stage original audio assets
+        if: always()
+        run: |
+          set -e
+          OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
+          INPUT_DIR="inputs/${COURSE}/${LECTURE}"
+          mkdir -p "$OUTPUT_DIR"
+          found=0
+          shopt -s nullglob
+          for audio in "$INPUT_DIR"/audio_p*.mp3 "$INPUT_DIR"/audio_p*.m4a "$INPUT_DIR"/audio_p*.wav "$INPUT_DIR"/audio_p*.aac; do
+            cp "$audio" "$OUTPUT_DIR/"
+            echo "staged $(basename "$audio") ($(stat -c%s "$audio") bytes)"
+            found=1
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "no audio_pN.* assets beside the transcript; publishing text-only"
+          fi
+
+      - name: Check out V3 website repository
+        id: checkout-site
+        if: always() && steps.generate.outcome == 'success'
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/course-notes-site-v3
+          ref: main
+          token: ${{ secrets.SITE_REPO_TOKEN }}
+          path: site-repo
+
+      - name: Publish package and update website catalog
+        if: always() && steps.generate.outcome == 'success' && steps.checkout-site.outcome == 'success' && hashFiles('outputs/**/v3-site-bundle/catalog.fragment.json') != ''
+        env:
+          SITE_COURSE_NAME: ${{ inputs.course_name }}
+          SITE_LECTURE_TITLE: ${{ inputs.lecture_title }}
+        run: |
+          set -euo pipefail
+          OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
+          SITE_COURSE_NAME="${SITE_COURSE_NAME:-$COURSE}"
+          SITE_LECTURE_TITLE="${SITE_LECTURE_TITLE:-${VIDEO_TITLE:-$LECTURE}}"
+          echo "website course name: $SITE_COURSE_NAME"
+          echo "website lecture title: $SITE_LECTURE_TITLE"
+          ARGS=(--output-dir "$OUTPUT_DIR" --site-root site-repo
+                --course-name "$SITE_COURSE_NAME"
+                --lecture-title "$SITE_LECTURE_TITLE")
+          python -m core.notes.publish_site "${ARGS[@]}" > "$RUNNER_TEMP/publish.log" 2>&1 || {
+            echo "::error::publish_site failed:"; tail -6 "$RUNNER_TEMP/publish.log"; exit 1; }
+          node site-repo/scripts/generate-catalog-pages.mjs site-repo > "$RUNNER_TEMP/catalog.log" 2>&1 || {
+            echo "::error::generate-catalog-pages failed:"; tail -6 "$RUNNER_TEMP/catalog.log"; exit 1; }
+          cd site-repo
+          git config user.name "course-notes-runner"
+          git config user.email "course-notes-runner@users.noreply.github.com"
+          git add catalog.json index.html courses items
+          git diff --cached --check
+          if git diff --cached --quiet; then
+            echo "website already contains this exact lecture package; no commit required"
+          else
+            git commit -m "publish: course lecture package [skip ci]"
+            git push origin HEAD:main
+            echo "published to course-notes-site-v3/main; Cloudflare Pages deploys automatically"
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "course=${COURSE} lecture=${LECTURE}"
+          echo "stage0=${{ steps.stage0.outcome }} generate=${{ steps.generate.outcome }} pdf=${{ steps.compile-pdf.outcome }} site=${{ steps.checkout-site.outcome }}"
+          if [ -f "outputs/${COURSE}/${LECTURE}/lecture.pdf" ]; then echo "lecture.pdf: produced"; else echo "lecture.pdf: not produced"; fi

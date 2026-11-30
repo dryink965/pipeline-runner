@@ -371,6 +371,17 @@ def course_pdf_marker_is_fresh(marker: dict | None, create_time: str | int) -> b
         return False
     return 0 <= delta <= 30 * 60 * 1000
 
+def course_pdf_marker_applies_to_message(
+    marker: dict | None, msg_type: str, file_name: str, create_time: str | int
+) -> bool:
+    """Only the immediately following user PDF may consume a course marker."""
+    return (
+        bool(marker)
+        and msg_type == "file"
+        and Path(str(file_name or "")).suffix.lower() == ".pdf"
+        and course_pdf_marker_is_fresh(marker, create_time)
+    )
+
 
 def select_new_user_messages(messages: list[dict], state: dict) -> tuple[list[dict], bool]:
     """Filter the inclusive, second-granularity Feishu query by millisecond watermark."""
@@ -465,6 +476,16 @@ def main() -> int:
             content = json.loads(msg.get("body", {}).get("content", "{}"))
         except ValueError:
             content = {}
+
+        marker_message = msg_type == "text" and is_course_pdf_marker(content.get("text", ""))
+        marker_pdf_message = course_pdf_marker_applies_to_message(
+            course_pdf_marker, msg_type, str(content.get("file_name", "") or ""),
+            msg.get("create_time", "0"),
+        )
+        if course_pdf_marker and not marker_message and not marker_pdf_message:
+            # Any intervening user message other than the immediately following PDF cancels it.
+            course_pdf_marker = None
+            state_changed = True
 
         if msg_type == "text":
             text = str(content.get("text", "") or "")
@@ -589,9 +610,8 @@ def main() -> int:
             file_name = str(content.get("file_name", "") or "")
             file_key = str(content.get("file_key", "") or "")
             ext = Path(file_name).suffix.lower()
-            marked_course_pdf = (
-                ext == ".pdf"
-                and course_pdf_marker_is_fresh(course_pdf_marker, msg.get("create_time", "0"))
+            marked_course_pdf = course_pdf_marker_applies_to_message(
+                course_pdf_marker, msg_type, file_name, msg.get("create_time", "0")
             )
             named_course_pdf = (
                 ext == ".pdf"

@@ -282,6 +282,12 @@ def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) ->
     lecture = sanitize_slug(pending.get("lecture", ""))
     if not course or not lecture:
         raise ValueError("课程名和讲次名不能为空；板书图片必须明确归属")
+    lecture_dir = inbox_root / "inbox" / course / lecture
+    meta = lecture_dir / "lecture.yaml"
+    if not meta.is_file():
+        raise FileNotFoundError("该讲次尚无 lecture.yaml；请先上传课程录音和讲次配置，再发送板书图片")
+    if not (lecture_dir / "audio.m4a").is_file():
+        raise FileNotFoundError("该讲次尚无 audio.m4a；请先上传课程录音，再发送板书图片")
     payload = fs.download_resource(pending["file_message_id"], pending["file_key"], "image")
     if not payload:
         raise RuntimeError("飞书返回了空图片")
@@ -291,20 +297,28 @@ def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) ->
         ext = ".jpg"
     elif payload.startswith(b"\x89PNG\r\n\x1a\n"):
         ext = ".png"
-    elif payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
-        ext = ".webp"
     elif payload[4:12] in (b"ftypheic", b"ftypheix", b"ftyphevc", b"ftypmif1"):
         ext = ".heic"
     else:
-        raise RuntimeError("无法识别板书图片格式（仅接受 JPEG/PNG/WebP/HEIC）")
-    board_dir = inbox_root / "inbox" / course / lecture / "board"
+        raise RuntimeError("无法识别板书图片格式（仅接受 HEIC/JPG/PNG）")
+    board_dir = lecture_dir / "board"
     board_dir.mkdir(parents=True, exist_ok=True)
+    existing = [p for p in board_dir.iterdir() if p.is_file() and p.suffix.lower() in {".heic", ".jpg", ".jpeg", ".png"}]
+    if len(existing) >= 9:
+        raise RuntimeError("每讲最多接收 9 张板书照片")
     target = board_dir / f"feishu-{pending['file_message_id']}{ext}"
     if target.exists():
         raise FileExistsError(f"板书文件已存在：{target.name}")
     target.write_bytes(payload)
-    return str(target.relative_to(inbox_root))
 
+    # A metadata comment makes lecture.yaml part of the push diff. The existing
+    # stage-0 receiver resolves the target lecture from changed lecture.yaml paths.
+    meta_text = meta.read_text(encoding="utf-8")
+    if "board:" not in meta_text:
+        meta_text = meta_text.rstrip() + "\n\nboard:\n  photos: board/\n  caption_model: auto\n"
+    meta_text = meta_text.rstrip() + f"\n# Feishu board image update: {pending['file_message_id']}\n"
+    meta.write_text(meta_text, encoding="utf-8")
+    return str(target.relative_to(inbox_root))
 
 def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
     inputs: dict = {"course_name": "", "lecture_title": title}

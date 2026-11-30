@@ -5,9 +5,11 @@ Runs every heartbeat round (feishu-inbox.yml) alongside the translation lane,
 in the same p2p chat. This lane claims:
   - text messages containing Bilibili links (www.bilibili.com / b23.tv)
   - audio/video file messages (mp3/m4a/aac/wav/flac/ogg/opus/mp4/mov/mkv/webm)
+  - image messages, assigned to a course/lecture and stored under inbox/.../board/
+  - course reference PDFs prefixed with 课程_ or course_, stored under books/<book-id>/
 
 Interaction protocol (user-facing, two questions then it runs):
-  user:  <bilibili link>  or  <audio/video file>
+  user:  <bilibili link>  or  <audio/video file>  or  <board image>
   bot :  ✅ 已收到… 请回复【课程名 讲次名】（空格隔开；哪部分不确定就用 # 代替）
   user:  微分几何 第02讲            (or "#", or "微分几何 #")
   bot :  已记录… 请回复本讲标题；不确定就回复 # 自动取名。
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re

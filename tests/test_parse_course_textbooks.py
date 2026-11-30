@@ -20,6 +20,7 @@ class CourseTextbookParserTests(unittest.TestCase):
             self.assertTrue(allowed_again)
             payload = module.json.loads(ledger.read_text(encoding="utf-8"))
             self.assertEqual(payload["reserved_pages"], 1200)
+            self.assertFalse(module.reserve_daily_pages(root, "book-a", 1200)[0])
 
     def test_daily_page_budget_defers_excess_pages(self):
         with tempfile.TemporaryDirectory() as tmp:

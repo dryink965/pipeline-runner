@@ -187,10 +187,10 @@ class CourseIntakeTests(unittest.TestCase):
             lecture = root / "inbox" / "course" / "lecture"
             lecture.mkdir(parents=True)
             (lecture / "audio.mp3").write_bytes(b"audio")
-            (lecture / "lecture.yaml").write_text("schema_version: 1\\n", encoding="utf-8")
+            (lecture / "lecture.yaml").write_text("schema_version: 1\n", encoding="utf-8")
             class MultiFakeFeishu:
                 def download_resource(self, message_id, resource_key, resource_type):
-                    return b"\\x89PNG\\r\\n\\x1a\\n" + resource_key.encode()
+                    return b"\x89PNG\r\n\x1a\n" + resource_key.encode()
             pending = {
                 "course": "course",
                 "lecture": "lecture",

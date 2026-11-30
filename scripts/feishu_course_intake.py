@@ -491,9 +491,11 @@ def main() -> int:
                     if len(payload) > 100 * 1024 * 1024:
                         raise RuntimeError("课程 PDF 超过 100 MiB 上限")
                     stem = Path(file_name).stem
-                    book_id = sanitize_slug(stem)
-                    if not book_id:
-                        book_id = "course-book-" + hashlib.sha256(file_name.encode("utf-8")).hexdigest()[:10]
+                    candidate = sanitize_slug(stem).lower().replace("_", "-")
+                    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", candidate):
+                        book_id = candidate
+                    else:
+                        book_id = "course-book-" + hashlib.sha256(payload).hexdigest()[:12]
                     book_dir = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve() / "books" / book_id
                     target = book_dir / "original.pdf"
                     if target.exists():

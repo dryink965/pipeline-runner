@@ -81,6 +81,46 @@ class CourseIntakeTests(unittest.TestCase):
             )
         )
 
+    def test_marker_transition_consumes_only_next_user_pdf(self):
+        marker = None
+        is_marker, is_pdf, marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "note", "msg_type": "text", "create_time": "1000"},
+            {"text": "课程_"},
+        )
+        self.assertTrue(is_marker)
+        self.assertFalse(is_pdf)
+        self.assertEqual(marker["message_id"], "note")
+
+        is_marker, is_pdf, marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "other", "msg_type": "text", "create_time": "1001"},
+            {"text": "这不是 PDF"},
+        )
+        self.assertFalse(is_marker)
+        self.assertFalse(is_pdf)
+        self.assertIsNone(marker)
+
+    def test_marker_transition_accepts_pdf_and_expires_after_thirty_minutes(self):
+        marker = {"message_id": "note", "create_time": "1000"}
+        is_marker, is_pdf, next_marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "pdf", "msg_type": "file", "create_time": "1001"},
+            {"file_name": "unchanged-name.pdf"},
+        )
+        self.assertFalse(is_marker)
+        self.assertTrue(is_pdf)
+        self.assertIsNone(next_marker)
+
+        is_marker, is_pdf, next_marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "late", "msg_type": "file", "create_time": "1801001"},
+            {"file_name": "unchanged-name.pdf"},
+        )
+        self.assertFalse(is_marker)
+        self.assertFalse(is_pdf)
+        self.assertIsNone(next_marker)
+
     def test_bilibili_url_detection(self):
         self.assertEqual(
             module.find_bilibili_url("课程链接 https://www.bilibili.com/video/BV123"),

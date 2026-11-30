@@ -1,10 +1,12 @@
 name: Course notes pipeline (Bilibili E2E)
 
 # Runs the FULL course-notes pipeline on this PUBLIC repo's free runners:
-#   Bilibili download -> stage-0 ingest (normalize / part split / Groq ASR)
+#   entry mode A (bilibili_url): download from Bilibili -> stage-0 ingest
+#   entry mode B (feishu_*): download a recording sent to the Feishu bot
+#   -> stage-0 ingest (normalize / part split / Groq ASR)
 #   -> lecture generation (chunk drafting -> global integration -> independent
 #   review, Zhipu free tier) -> XeLaTeX PDF -> publish to course-notes-site-v3
-#   (private repo, auth-gated website).
+#   (private repo, auth-gated website) -> Feishu completion/failure notice.
 #
 # Privacy discipline:
 #   - All verbose step output goes to $RUNNER_TEMP files; only error summary
@@ -18,8 +20,9 @@ on:
   workflow_dispatch:
     inputs:
       bilibili_url:
-        description: "Bilibili video URL (https://www.bilibili.com/video/BV...)"
-        required: true
+        description: "Bilibili video URL (leave empty for the Feishu-recording mode)"
+        required: false
+        default: ""
         type: string
       course:
         description: "Course slug under inbox/ (default: bilibili-import)"
@@ -37,7 +40,22 @@ on:
         default: ""
         type: string
       lecture_title:
-        description: "Website display lecture title (optional, default: video title)"
+        description: "Website display lecture title (optional, default: video/file title)"
+        required: false
+        default: ""
+        type: string
+      feishu_message_id:
+        description: "Feishu message id carrying a recording (recording mode)"
+        required: false
+        default: ""
+        type: string
+      feishu_file_key:
+        description: "Feishu file key of the recording (recording mode)"
+        required: false
+        default: ""
+        type: string
+      feishu_file_name:
+        description: "Feishu file name of the recording (recording mode)"
         required: false
         default: ""
         type: string
@@ -88,15 +106,20 @@ jobs:
           git -C inbox-checkout config user.name "course-notes-runner"
           git -C inbox-checkout config user.email "course-notes-runner@users.noreply.github.com"
 
-      - name: Resolve course/lecture and seed bilibili cookie
+      - name: Resolve course/lecture/mode (seed bilibili cookie when needed)
         env:
           BILIBILI_URL: ${{ inputs.bilibili_url }}
+          FEISHU_FILE_ID: ${{ inputs.feishu_message_id }}
+          FEISHU_FILE_NAME: ${{ inputs.feishu_file_name }}
           INPUT_COURSE: ${{ inputs.course }}
           INPUT_LECTURE: ${{ inputs.lecture }}
         run: |
           # Bilibili anti-bot (HTTP 412 on datacenter IPs): seed a buvid cookie
           # once and keep ALL yt-dlp webpage fetches to ONE per run (the title
-          # is captured during the download call itself).
+          # is captured during the download call itself). Recording mode skips it.
+          if [ -z "${BILIBILI_URL:-}" ]; then
+            echo "bilibili cookie seeding skipped (recording mode)"
+          else
           python3 - <<'PY'
           import json, os, random, urllib.request, uuid
           ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
@@ -123,26 +146,46 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"BILI_COOKIE_FILE={path}\n")
           PY
+          fi
           python3 - <<'PY'
           import datetime, os, re
-          url = os.environ["BILIBILI_URL"].strip()
-          if not re.match(r"^https?://", url):
-              raise SystemExit("bilibili_url must be an http(s) URL")
-          course = (os.environ.get("INPUT_COURSE") or "").strip() or "bilibili-import"
+          url = os.environ.get("BILIBILI_URL", "").strip()
+          file_id = os.environ.get("FEISHU_FILE_ID", "").strip()
+          file_name = os.environ.get("FEISHU_FILE_NAME", "").strip()
+          course = (os.environ.get("INPUT_COURSE") or "").strip()
           lecture = (os.environ.get("INPUT_LECTURE") or "").strip()
+          mode = ""
+          if url:
+              mode = "bilibili"
+              if not re.match(r"^https?://", url):
+                  raise SystemExit("bilibili_url must be an http(s) URL")
+              course = course or "bilibili-import"
+              if not lecture:
+                  lecture = "lecture-" + datetime.datetime.now().strftime("%Y%m%d-%H%M")
+          elif file_id:
+              mode = "recording"
+              course = course or "飞书录音"
+              if not lecture:
+                  stem = file_name.rsplit(".", 1)[0] if "." in file_name else file_name
+                  base = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in stem)
+                  base = re.sub(r"-{2,}", "-", base).strip("-._")[:48]
+                  lecture = base or ("lecture-" + datetime.datetime.now().strftime("%Y%m%d-%H%M"))
+          else:
+              raise SystemExit("provide bilibili_url, or feishu_message_id + feishu_file_key")
           if course in {".", ".."} or "/" in course or "\\" in course:
               raise SystemExit("invalid course slug")
-          if lecture and (lecture in {".", ".."} or "/" in lecture or "\\" in lecture):
+          if lecture in {".", ".."} or "/" in lecture or "\\" in lecture:
               raise SystemExit("invalid lecture slug")
-          if not lecture:
-              lecture = "lecture-" + datetime.datetime.now().strftime("%Y%m%d-%H%M")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"COURSE={course}\n")
               fh.write(f"LECTURE={lecture}\n")
-          print(f"course={course} lecture={lecture}")
+              fh.write(f"MODE={mode}\n")
+          print(f"course={course} lecture={lecture} mode={mode}")
           PY
 
-      - name: Download Bilibili audio and encode to 64k mono mp3
+      - name: Download Bilibili audio (title captured here)
+        id: source-bilibili
+        if: inputs.bilibili_url != ''
         env:
           BILIBILI_URL: ${{ inputs.bilibili_url }}
         run: |
@@ -172,6 +215,49 @@ jobs:
           {
             echo "VIDEO_TITLE=$VIDEO_TITLE"
           } >> "$GITHUB_ENV"
+
+      - name: Download recording from Feishu
+        id: source-feishu
+        if: inputs.feishu_message_id != ''
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_MESSAGE_ID: ${{ inputs.feishu_message_id }}
+          FEISHU_FILE_KEY: ${{ inputs.feishu_file_key }}
+          FEISHU_FILE_NAME: ${{ inputs.feishu_file_name }}
+        run: |
+          set -e
+          DEST="inbox-checkout/inbox/${COURSE}/${LECTURE}"
+          mkdir -p "$DEST"
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+          dest = Path("inbox-checkout") / "inbox" / os.environ["COURSE"] / os.environ["LECTURE"]
+          req = urllib.request.Request(
+              "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+              data=json.dumps({"app_id": os.environ["FEISHU_APP_ID"],
+                               "app_secret": os.environ["FEISHU_APP_SECRET"]}).encode(),
+              method="POST", headers={"Content-Type": "application/json"})
+          token = json.loads(urllib.request.urlopen(req, timeout=60).read().decode())["tenant_access_token"]
+          url = (f"https://open.feishu.cn/open-apis/im/v1/messages/{os.environ['FEISHU_MESSAGE_ID']}"
+                 f"/resources/{os.environ['FEISHU_FILE_KEY']}?type=file")
+          data = urllib.request.urlopen(
+              urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"}),
+              timeout=900).read()
+          if len(data) > 190 * 1024 * 1024:
+              raise SystemExit("recording exceeds 190 MiB; split it before sending")
+          ext = Path(os.environ["FEISHU_FILE_NAME"]).suffix.lower() or ".bin"
+          (dest / f"source{ext}").write_bytes(data)
+          print(f"recording downloaded: bytes={len(data)}")
+          PY
+          {
+            echo "VIDEO_TITLE=${FEISHU_FILE_NAME}"
+          } >> "$GITHUB_ENV"
+
+      - name: Encode to 64k mono mp3 (site-size guard)
+        run: |
+          set -e
+          DEST="inbox-checkout/inbox/${COURSE}/${LECTURE}"
           SRC=$(ls "$DEST"/source.* 2>/dev/null | head -n 1)
           test -n "$SRC" || { echo "::error::no media downloaded"; exit 1; }
           DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC")
@@ -197,18 +283,23 @@ jobs:
           from pathlib import Path
           import yaml
           dest = Path("inbox-checkout") / "inbox" / os.environ["COURSE"] / os.environ["LECTURE"]
+          mode = os.environ.get("MODE", "bilibili")
+          source = {"files": ["audio.mp3"]}
+          site_type = "B站视频"
+          if mode == "bilibili":
+              source["type"] = "bilibili"
+              source["url"] = os.environ["BILIBILI_URL"].strip()
+          else:
+              source["type"] = "recording"
+              site_type = "课堂录音"
           spec = {
               "schema_version": 1,
               "course": os.environ["COURSE"],
               "lecture": os.environ["LECTURE"],
               "title": os.environ.get("VIDEO_TITLE") or os.environ["LECTURE"],
               "date": datetime.date.today().isoformat(),
-              "source": {
-                  "type": "bilibili",
-                  "url": os.environ["BILIBILI_URL"].strip(),
-                  "files": ["audio.mp3"],
-              },
-              "site": {"source_type": "B站视频"},
+              "source": source,
+              "site": {"source_type": site_type},
               "asr": {"provider": "auto", "language": "zh"},
               "parts": {"target_minutes": 40, "max_mib": 25, "kbps": 64, "encode": "always"},
           }
@@ -227,7 +318,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "inbox already contains this lecture; nothing to commit"
           else
-            git commit -m "ingest: bilibili lecture ${COURSE}/${LECTURE} [skip ci]"
+            git commit -m "ingest: course lecture ${COURSE}/${LECTURE} [skip ci]"
             git push "https://x-access-token:${INBOX_TOKEN}@github.com/dryink965/course-notes-inbox.git" HEAD:main
             echo "raw audio archived to the private inbox repo"
           fi
@@ -485,6 +576,7 @@ jobs:
           path: site-repo
 
       - name: Publish package and update website catalog
+        id: publish
         if: always() && steps.generate.outcome == 'success' && steps.checkout-site.outcome == 'success' && hashFiles('outputs/**/v3-site-bundle/catalog.fragment.json') != ''
         env:
           SITE_COURSE_NAME: ${{ inputs.course_name }}
@@ -494,8 +586,7 @@ jobs:
           OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
           SITE_COURSE_NAME="${SITE_COURSE_NAME:-$COURSE}"
           SITE_LECTURE_TITLE="${SITE_LECTURE_TITLE:-${VIDEO_TITLE:-$LECTURE}}"
-          echo "website course name: $SITE_COURSE_NAME"
-          echo "website lecture title: $SITE_LECTURE_TITLE"
+          echo "website display names applied (values not echoed here)"
           ARGS=(--output-dir "$OUTPUT_DIR" --site-root site-repo
                 --course-name "$SITE_COURSE_NAME"
                 --lecture-title "$SITE_LECTURE_TITLE")
@@ -515,6 +606,68 @@ jobs:
             git push origin HEAD:main
             echo "published to course-notes-site-v3/main; Cloudflare Pages deploys automatically"
           fi
+
+      - name: Notify Feishu (completion / failure)
+        if: always()
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          INPUT_LECTURE_TITLE: ${{ inputs.lecture_title }}
+          SOURCE_BILIBILI_OUTCOME: ${{ steps.source-bilibili.outcome }}
+          SOURCE_FEISHU_OUTCOME: ${{ steps.source-feishu.outcome }}
+          STAGE0_OUTCOME: ${{ steps.stage0.outcome }}
+          GENERATE_OUTCOME: ${{ steps.generate.outcome }}
+          PDF_OUTCOME: ${{ steps.compile-pdf.outcome }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          app_id = os.environ.get("FEISHU_APP_ID", "")
+          app_secret = os.environ.get("FEISHU_APP_SECRET", "")
+          if not app_id or not app_secret:
+              print("notify skipped: feishu credentials missing")
+              raise SystemExit(0)
+          course = os.environ.get("COURSE", "")
+          lecture = os.environ.get("LECTURE", "")
+          title = (os.environ.get("INPUT_LECTURE_TITLE", "").strip()
+                   or os.environ.get("VIDEO_TITLE", "").strip()
+                   or lecture)
+          source_outcome = (os.environ.get("SOURCE_BILIBILI_OUTCOME", "")
+                            or os.environ.get("SOURCE_FEISHU_OUTCOME", ""))
+          stages = [
+              ("下载音频", source_outcome),
+              ("切分转写", os.environ.get("STAGE0_OUTCOME", "")),
+              ("讲义写作", os.environ.get("GENERATE_OUTCOME", "")),
+              ("PDF 编译", os.environ.get("PDF_OUTCOME", "")),
+              ("网站发布", os.environ.get("PUBLISH_OUTCOME", "")),
+          ]
+          failed_stage = next((name for name, outcome in stages if outcome == "failure"), None)
+          if os.environ.get("PUBLISH_OUTCOME", "") == "success":
+              if os.environ.get("PDF_OUTCOME", "") == "success":
+                  text = (f"🎉 讲义完成并已上架：课程《{course}》讲次《{lecture}》标题《{title}》。\n"
+                          "PDF、网页讲义、逐字稿、音频都已生成；等一两分钟网页部署后打开网站即可查看。")
+              else:
+                  text = (f"✅ 讲义已上架（网页+逐字稿+音频）：课程《{course}》讲次《{lecture}》。\n"
+                          "PDF 编译这次没通过，网页草稿可以先看；重发同一条链接/录音可补 PDF。")
+          else:
+              text = (f"⚠️ 讲义流水线失败于【{failed_stage or '未知环节'}】：课程《{course}》讲次《{lecture}》。\n"
+                      "重发同一条链接或录音即可续跑，已完成的部分会自动复用，不会从头再来。")
+          req = urllib.request.Request(
+              "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+              data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode(),
+              method="POST", headers={"Content-Type": "application/json"})
+          token = json.loads(urllib.request.urlopen(req, timeout=60).read().decode())["tenant_access_token"]
+          body = {"receive_id": "oc_82814d9b030f1ccc0120bae43fa5faa3",
+                  "msg_type": "text",
+                  "content": json.dumps({"text": text}, ensure_ascii=False)}
+          req = urllib.request.Request(
+              "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+              data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
+              headers={"Authorization": f"Bearer {token}",
+                       "Content-Type": "application/json; charset=utf-8"})
+          resp = json.loads(urllib.request.urlopen(req, timeout=60).read().decode())
+          print(f"notify: code={resp.get('code')}")
+          PY
 
       - name: Summary
         if: always()

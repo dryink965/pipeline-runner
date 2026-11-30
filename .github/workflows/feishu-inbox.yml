@@ -4,9 +4,9 @@ name: Feishu intake (runner)
 # （platform 已知问题，手动触发正常），因此这里不使用 schedule，改用自续跑链：
 #   每轮开始时先触发下一轮（下一轮排队，轮到它时睡满 15 分钟间隔再干活），然后自己干活。
 # 链条停止方式：在 Actions 页面禁用本工作流，或用 rearm=false 手动触发一次。
-# 每轮末尾顺带唤醒 review-translation 与 translate-initial（各自空闲时才派发）。
+# 本工作流仅负责飞书收件与解析，不再启动旧 API 初译/审校流程。
 # 本仓库不含任何书籍内容；检出与回写均使用受限令牌（RUNNER_PAT）。
-# 两条取件车道共用一轮心跳：教材 PDF → 翻译链路（scripts/feishu_inbox.py）；
+# 教材 PDF → MinerU 解析；
 # B站链接 / 录音文件 → 讲义链路（scripts/feishu_course_intake.py，问答式收信息）。
 
 on:
@@ -161,33 +161,3 @@ jobs:
         if: steps.preflight.outputs.ready == 'true'
         run: python3 runner-self/scripts/feishu_course_intake.py
 
-      - name: Kick review and initial translation when idle
-        if: steps.preflight.outputs.ready == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
-        run: |
-          # depth = 队列深度：把该工作流的排队+运行中数量补足到 depth；
-          # 多个 run 靠 concurrency 组串行执行，实现近乎连续的审校。
-          # review 每轮只要 ~3-4 分钟，单队列会空等心跳；深度 3 ≈ 吞吐提升 ~3 倍。
-          kick() {
-            wf="$1"
-            depth="${2:-1}"
-            active=$(gh api "repos/$OWNER_REPO/actions/workflows/$wf/runs?per_page=12" \
-              --jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress")] | length' 2>/dev/null || echo 0)
-            to_dispatch=$((depth - ${active:-0}))
-            if [ "$to_dispatch" -le 0 ]; then
-              echo "$wf queue already full (${active}/${depth}); skip"
-              return 0
-            fi
-            i=0
-            while [ "$i" -lt "$to_dispatch" ]; do
-              if gh workflow run "$wf" --repo "$OWNER_REPO" --ref main 2>/dev/null; then
-                echo "dispatched $wf (queue $((active + i + 1))/${depth})"
-              else
-                echo "::warning::could not dispatch $wf (missing or no permission; will retry next cycle)"
-              fi
-              i=$((i + 1))
-            done
-          }
-          kick "review-translation.yml" 3
-          kick "translate-initial.yml" 1

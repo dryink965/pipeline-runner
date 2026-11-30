@@ -94,6 +94,34 @@ jobs:
           INPUT_COURSE: ${{ inputs.course }}
           INPUT_LECTURE: ${{ inputs.lecture }}
         run: |
+          # Bilibili anti-bot (HTTP 412 on datacenter IPs): seed a buvid cookie
+          # once and reuse it for every yt-dlp call in this run.
+          python3 - <<'PY'
+          import json, os, random, urllib.request, uuid
+          ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+          try:
+              req = urllib.request.Request(
+                  "https://api.bilibili.com/x/frontend/finger/spi",
+                  headers={"User-Agent": ua, "Referer": "https://www.bilibili.com/"})
+              data = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+              b3 = (data.get("data") or {}).get("b_3") or ""
+              b4 = (data.get("data") or {}).get("b_4") or ""
+              if not b3:
+                  raise RuntimeError("no b_3 in response")
+              print("buvid: fetched from finger/spi")
+          except Exception as exc:
+              b3 = str(uuid.uuid4()).upper() + str(random.randint(100000, 999999)) + "infoc"
+              b4 = ""
+              print("buvid: finger/spi unavailable (%s); fabricated fallback" % exc)
+          lines = [".bilibili.com\tTRUE\t/\tTRUE\t0\tbuvid3\t%s\n" % b3]
+          if b4:
+              lines.append(".bilibili.com\tTRUE\t/\tTRUE\t0\tbuvid4\t%s\n" % b4)
+          path = os.path.join(os.environ.get("RUNNER_TEMP", "."), "bili-cookies.txt")
+          with open(path, "w", encoding="utf-8") as fh:
+              fh.write("# Netscape HTTP Cookie File\n" + "".join(lines))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"BILI_COOKIE_FILE={path}\n")
+          PY
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import datetime, os, re, subprocess
           url = os.environ["BILIBILI_URL"].strip()
@@ -105,10 +133,12 @@ jobs:
               raise SystemExit("invalid course slug")
           if lecture and (lecture in {".", ".."} or "/" in lecture or "\\" in lecture):
               raise SystemExit("invalid lecture slug")
-          proc = subprocess.run(
-              ["python", "-m", "yt_dlp", "--no-playlist", "--skip-download",
-               "--no-warnings", "--print", "title", url],
-              capture_output=True, text=True, timeout=120)
+          ytdlp = ["python", "-m", "yt_dlp", "--no-playlist", "--skip-download",
+                   "--no-warnings"]
+          if os.environ.get("BILI_COOKIE_FILE") and os.path.isfile(os.environ["BILI_COOKIE_FILE"]):
+              ytdlp += ["--cookies", os.environ["BILI_COOKIE_FILE"]]
+          ytdlp += ["--print", "title", url]
+          proc = subprocess.run(ytdlp, capture_output=True, text=True, timeout=120)
           lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
           title = lines[-1] if lines else ""
           if not lecture:
@@ -130,10 +160,23 @@ jobs:
           set -e
           DEST="inbox-checkout/inbox/${COURSE}/${LECTURE}"
           mkdir -p "$DEST"
-          python -m yt_dlp --no-playlist --no-warnings \
-            -f "bestaudio/best" -o "$DEST/source.%(ext)s" "$BILIBILI_URL" \
-            > "$RUNNER_TEMP/ytdlp.log" 2>&1 || {
-              echo "::error::yt-dlp download failed; last lines:"; tail -4 "$RUNNER_TEMP/ytdlp.log"; exit 1; }
+          YTDLP_ARGS=(--no-playlist --no-warnings -f "bestaudio/best")
+          if [ -n "${BILI_COOKIE_FILE:-}" ] && [ -f "$BILI_COOKIE_FILE" ]; then
+            YTDLP_ARGS+=(--cookies "$BILI_COOKIE_FILE")
+          fi
+          YTDLP_ARGS+=(--add-headers "Referer: https://www.bilibili.com/")
+          dl_ok=0
+          for dl_attempt in 1 2 3; do
+            echo "yt-dlp download attempt ${dl_attempt}/3"
+            python -m yt_dlp "${YTDLP_ARGS[@]}" -o "$DEST/source.%(ext)s" "$BILIBILI_URL" \
+              > "$RUNNER_TEMP/ytdlp.log" 2>&1 && { dl_ok=1; break; }
+            if [ "$dl_attempt" -lt 3 ]; then sleep 20; fi
+          done
+          if [ "$dl_ok" -ne 1 ]; then
+            echo "::error::yt-dlp download failed after retries; last lines:"
+            tail -4 "$RUNNER_TEMP/ytdlp.log"
+            exit 1
+          fi
           SRC=$(ls "$DEST"/source.* 2>/dev/null | head -n 1)
           test -n "$SRC" || { echo "::error::no media downloaded"; exit 1; }
           DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC")

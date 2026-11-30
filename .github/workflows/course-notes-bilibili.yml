@@ -327,34 +327,50 @@ jobs:
           audios = dash.get("audio") or []
           if not audios:
               raise SystemExit("ERR playurl returned no dash audio")
-          low = min(audios, key=lambda a: a["id"])
-          candidates = [low["base_url"]] + list(low.get("backup_url") or [])
+          low_streams = sorted(audios, key=lambda a: a["id"])
+          MIRROR_HOSTS = ["upos-sz-mirrorcoso1.bilivideo.com", "upos-sz-mirrorali.bilivideo.com",
+                          "upos-sz-mirror08c.bilivideo.com"]
           last_err = None
-          for i, cand in enumerate(candidates, 1):
-              try:
-                  req = urllib.request.Request(cand, headers={"User-Agent": UA, "Referer": "https://www.bilibili.com/"})
-                  with urllib.request.urlopen(req, timeout=900) as resp, open(dest / "source.m4s", "wb") as fh:
-                      total = 0
-                      while True:
-                          chunk = resp.read(1 << 20)
-                          if not chunk:
-                              break
-                          fh.write(chunk)
-                          total += len(chunk)
-                  if total < 1 << 20:
-                      raise SystemExit(f"ERR download too small: {total} bytes")
-                  print(f"OK audio id={low['id']} bytes={total}")
-                  with open(title_file, "w", encoding="utf-8") as fh:
-                      fh.write(part_title + "\n")
-                  sys.exit(0)
-              except SystemExit:
-                  raise
-              except Exception as exc:
-                  last_err = f"{type(exc).__name__}: {exc}"
-                  print(f"NOTE cdn try{i} failed: {last_err}")
+          for stream in low_streams:
+              p = urllib.parse.urlparse(stream["base_url"])
+              path_q = p.path + (("?" + p.query) if p.query else "")
+              hosts = [p.netloc] + [urllib.parse.urlparse(b).netloc for b in (stream.get("backup_url") or [])]
+              seen = set()
+              cands = []
+              for h in hosts + MIRROR_HOSTS:
+                  if h and h not in seen:
+                      seen.add(h)
+                      cands.append(f"https://{h}{path_q}")
+              for i, cand in enumerate(cands, 1):
+                  host = urllib.parse.urlparse(cand).netloc
+                  try:
+                      req = urllib.request.Request(cand, headers={"User-Agent": UA,
+                                                                  "Referer": "https://www.bilibili.com/",
+                                                                  "Cookie": f"buvid3={b3}"})
+                      with urllib.request.urlopen(req, timeout=900) as resp, open(dest / "source.m4s", "wb") as fh:
+                          total = 0
+                          while True:
+                              chunk = resp.read(1 << 20)
+                              if not chunk:
+                                  break
+                              fh.write(chunk)
+                              total += len(chunk)
+                      if total < 1 << 20:
+                          last_err = f"download too small: {total} bytes"
+                          print(f"NOTE cdn {host}: too small ({total}B)")
+                          continue
+                      print(f"OK audio id={stream['id']} bytes={total} via {host}")
+                      with open(title_file, "w", encoding="utf-8") as fh:
+                          fh.write(part_title + "\n")
+                      sys.exit(0)
+                  except SystemExit:
+                      raise
+                  except Exception as exc:
+                      last_err = f"{type(exc).__name__}: {exc}"
+                      print(f"NOTE cdn {host}: {str(last_err)[:80]}")
           raise SystemExit(f"ERR all CDN candidates failed: {last_err}")
           PY
-          tail -30 "$RUNNER_TEMP/apidl.log" || true
+          tail -40 "$RUNNER_TEMP/apidl.log" || true
           if [ "$api_ok" -ne 1 ]; then
             echo "::warning::API download path failed; falling back to yt-dlp"
             YTDLP_ARGS=(--no-playlist --no-warnings -f "bestaudio/best")

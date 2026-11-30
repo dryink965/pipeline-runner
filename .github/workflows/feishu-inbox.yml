@@ -155,6 +155,42 @@ jobs:
         with:
           path: runner-self
 
-      - name: Course-notes Feishu lane (Bilibili links and recordings)
+      - name: Check out private course inbox
         if: steps.preflight.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/course-notes-inbox
+          ref: main
+          token: ${{ secrets.INBOX_TOKEN }}
+          path: course-inbox
+
+      - name: Course-notes Feishu lane (Bilibili, recordings and board images)
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          COURSE_INBOX_PATH: course-inbox
         run: python3 runner-self/scripts/feishu_course_intake.py
+
+      - name: Commit course inbox changes
+        if: steps.preflight.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          git -C course-inbox config user.name "course-inbox[bot]"
+          git -C course-inbox config user.email "course-inbox[bot]@users.noreply.github.com"
+          git -C course-inbox add inbox/
+          if git -C course-inbox diff --cached --quiet; then
+            echo "No new course files."
+            exit 0
+          fi
+          git -C course-inbox commit -m "Feishu intake: add course board images"
+          for attempt in 1 2 3; do
+            git -C course-inbox fetch origin main
+            if git -C course-inbox rebase origin/main; then
+              if git -C course-inbox push origin HEAD:main; then exit 0; fi
+            else
+              git -C course-inbox rebase --abort || true
+            fi
+            echo "Course inbox push attempt ${attempt} failed; refreshing."
+            sleep 10
+          done
+          echo "::error::Could not publish course inbox files after 3 attempts."
+          exit 1

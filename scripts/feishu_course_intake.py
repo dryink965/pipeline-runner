@@ -5,9 +5,11 @@ Runs every heartbeat round (feishu-inbox.yml) alongside the translation lane,
 in the same p2p chat. This lane claims:
   - text messages containing Bilibili links (www.bilibili.com / b23.tv)
   - audio/video file messages (mp3/m4a/aac/wav/flac/ogg/opus/mp4/mov/mkv/webm)
+  - image messages, assigned to a course/lecture and stored under inbox/.../board/
+  - course reference PDFs prefixed with 课程_ or course_, stored under books/<book-id>/
 
 Interaction protocol (user-facing, two questions then it runs):
-  user:  <bilibili link>  or  <audio/video file>
+  user:  <bilibili link>  or  <audio/video file>  or  <board image>
   bot :  ✅ 已收到… 请回复【课程名 讲次名】（空格隔开；哪部分不确定就用 # 代替）
   user:  微分几何 第02讲            (or "#", or "微分几何 #")
   bot :  已记录… 请回复本讲标题；不确定就回复 # 自动取名。
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -86,6 +89,13 @@ def github_api(method: str, path: str, token: str, payload=None):
 
 
 def load_state(token: str) -> tuple[dict, str | None]:
+    inbox_root = os.environ.get("COURSE_INBOX_PATH", "")
+    if inbox_root:
+        local_state = Path(inbox_root).resolve() / STATE_PATH
+        if not local_state.is_file():
+            return json.loads(json.dumps(DEFAULT_STATE)), None
+        return json.loads(local_state.read_text(encoding="utf-8")), None
+
     status, resp = github_api(
         "GET", f"/repos/{STATE_REPO}/contents/{STATE_PATH}?ref=main", token
     )
@@ -98,6 +108,16 @@ def load_state(token: str) -> tuple[dict, str | None]:
 
 
 def save_state(token: str, state: dict, sha: str | None) -> None:
+    inbox_root = os.environ.get("COURSE_INBOX_PATH", "")
+    if inbox_root:
+        local_state = Path(inbox_root).resolve() / STATE_PATH
+        local_state.parent.mkdir(parents=True, exist_ok=True)
+        local_state.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return
+
     body = {
         "message": "ci: course feishu lane state [skip ci]",
         "content": base64.b64encode(
@@ -181,6 +201,12 @@ class Feishu:
                 break
         return out
 
+    def download_resource(self, message_id: str, resource_key: str, resource_type: str) -> bytes:
+        return self._request(
+            f"/im/v1/messages/{message_id}/resources/{resource_key}",
+            params=f"type={resource_type}", raw=True,
+        )
+
     def reply(self, message_id: str, text: str) -> None:
         try:
             self._request(
@@ -231,11 +257,15 @@ def sanitize_slug(name: str) -> str:
 
 def q1_text(kind: str, file_name: str, override: bool) -> str:
     head = "✅ 已收到新的" if override else "✅ 已收到"
-    what = "B站链接" if kind == "bilibili" else f"录音《{file_name}》"
+    what = ("B站链接" if kind == "bilibili" else
+            f"板书图片《{file_name}》" if kind == "board_image" else
+            f"录音《{file_name}》")
     return (
         f"{head}{what}。\n"
-        "请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）。\n"
-        "哪一部分不确定，就用 # 代替（只发一个 # 就是全部自动取名）。"
+        ("请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）；板书图片必须填写两项，且该讲次需先有录音和 lecture.yaml。"
+         if kind == "board_image" else
+         "请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）。\n"
+         "哪一部分不确定，就用 # 代替（只发一个 # 就是全部自动取名）。")
     )
 
 
@@ -264,11 +294,54 @@ def effective_names(pending: dict) -> tuple[str, str]:
     return course, lecture
 
 
+def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) -> str:
+    course = sanitize_slug(pending.get("course", ""))
+    lecture = sanitize_slug(pending.get("lecture", ""))
+    if not course or not lecture:
+        raise ValueError("课程名和讲次名不能为空；板书图片必须明确归属")
+    lecture_dir = inbox_root / "inbox" / course / lecture
+    meta = lecture_dir / "lecture.yaml"
+    if not meta.is_file():
+        raise FileNotFoundError("该讲次尚无 lecture.yaml；请先上传课程录音和讲次配置，再发送板书图片")
+    if not (lecture_dir / "audio.m4a").is_file():
+        raise FileNotFoundError("该讲次尚无 audio.m4a；请先上传课程录音，再发送板书图片")
+    payload = fs.download_resource(pending["file_message_id"], pending["file_key"], "image")
+    if not payload:
+        raise RuntimeError("飞书返回了空图片")
+    if len(payload) > 20 * 1024 * 1024:
+        raise RuntimeError("板书图片超过 20 MiB 上限")
+    if payload.startswith(b"\xff\xd8\xff"):
+        ext = ".jpg"
+    elif payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = ".png"
+    elif payload[4:12] in (b"ftypheic", b"ftypheix", b"ftyphevc", b"ftypmif1"):
+        ext = ".heic"
+    else:
+        raise RuntimeError("无法识别板书图片格式（仅接受 HEIC/JPG/PNG）")
+    board_dir = lecture_dir / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    existing = [p for p in board_dir.iterdir() if p.is_file() and p.suffix.lower() in {".heic", ".jpg", ".jpeg", ".png"}]
+    if len(existing) >= 9:
+        raise RuntimeError("每讲最多接收 9 张板书照片")
+    target = board_dir / f"feishu-{pending['file_message_id']}{ext}"
+    if target.exists():
+        raise FileExistsError(f"板书文件已存在：{target.name}")
+    target.write_bytes(payload)
+
+    # A metadata comment makes lecture.yaml part of the push diff. The existing
+    # stage-0 receiver resolves the target lecture from changed lecture.yaml paths.
+    meta_text = meta.read_text(encoding="utf-8")
+    if "board:" not in meta_text:
+        meta_text = meta_text.rstrip() + "\n\nboard:\n  photos: board/\n  caption_model: auto\n"
+    meta_text = meta_text.rstrip() + f"\n# Feishu board image update: {pending['file_message_id']}\n"
+    meta.write_text(meta_text, encoding="utf-8")
+    return str(target.relative_to(inbox_root))
+
 def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
     inputs: dict = {"course_name": "", "lecture_title": title}
     if pending["kind"] == "bilibili":
         inputs["bilibili_url"] = pending["bilibili_url"]
-    else:
+    elif pending["kind"] == "recording":
         inputs["feishu_message_id"] = pending["file_message_id"]
         inputs["feishu_file_key"] = pending["file_key"]
         inputs["feishu_file_name"] = pending["file_name"]
@@ -283,6 +356,100 @@ def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
     if status != 204:
         return False, f"HTTP {status} {str(resp)[:120]}"
     return True, ""
+
+
+def is_course_pdf_marker(text: str) -> bool:
+    return str(text or "").strip().lower() in {"课程_", "course_"}
+
+
+def course_pdf_marker_is_fresh(marker: dict | None, create_time: str | int) -> bool:
+    if not marker:
+        return False
+    try:
+        delta = int(create_time) - int(marker.get("create_time", 0))
+    except (TypeError, ValueError):
+        return False
+    return 0 <= delta <= 30 * 60 * 1000
+
+def course_pdf_marker_applies_to_message(
+    marker: dict | None, msg_type: str, file_name: str, create_time: str | int
+) -> bool:
+    """Only the immediately following user PDF may consume a course marker."""
+    return (
+        bool(marker)
+        and msg_type == "file"
+        and Path(str(file_name or "")).suffix.lower() == ".pdf"
+        and course_pdf_marker_is_fresh(marker, create_time)
+    )
+
+
+def advance_course_pdf_marker(
+    marker: dict | None, message: dict, content: dict
+) -> tuple[bool, bool, dict | None]:
+    """Advance the one-shot marker for one user message.
+
+    Returns (is_marker_text, is_tagged_pdf, next_marker). Call only for user messages.
+    """
+    msg_type = str(message.get("msg_type", ""))
+    create_time = message.get("create_time", "0")
+    marker_text = msg_type == "text" and is_course_pdf_marker(content.get("text", ""))
+    tagged_pdf = course_pdf_marker_applies_to_message(
+        marker, msg_type, str(content.get("file_name", "") or ""), create_time
+    )
+    if marker_text:
+        next_marker = {
+            "message_id": str(message.get("message_id", "")),
+            "create_time": str(create_time),
+        }
+    elif marker is not None and not tagged_pdf:
+        next_marker = None
+    elif tagged_pdf:
+        next_marker = None
+    else:
+        next_marker = None
+    return marker_text, tagged_pdf, next_marker
+
+
+def select_new_user_messages(messages: list[dict], state: dict) -> tuple[list[dict], bool]:
+    """Filter the inclusive, second-granularity Feishu query by millisecond watermark."""
+    watermark = int(state.get("last_create_time") or 0)
+    migrated = "last_message_ids" not in state
+    if migrated:
+        state["last_message_ids"] = [
+            str(m.get("message_id", ""))
+            for m in messages
+            if int(m.get("create_time", "0")) == watermark and m.get("message_id")
+        ]
+    seen = set(state.get("last_message_ids") or [])
+    selected = []
+    for message in messages:
+        if (message.get("sender") or {}).get("sender_type") != "user":
+            continue
+        timestamp = int(message.get("create_time", "0"))
+        message_id = str(message.get("message_id", ""))
+        if timestamp > watermark or (timestamp == watermark and message_id not in seen):
+            selected.append(message)
+    return selected, migrated
+
+
+def advance_message_watermark(messages: list[dict], state: dict) -> bool:
+    previous = int(state.get("last_create_time") or 0)
+    newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
+    if newest < previous or newest == 0:
+        return False
+    ids = [
+        str(m.get("message_id", ""))
+        for m in messages
+        if int(m.get("create_time", "0")) == newest and m.get("message_id")
+    ]
+    if newest > previous:
+        state["last_create_time"] = str(newest)
+        state["last_message_ids"] = ids
+        return True
+    merged = list(dict.fromkeys((state.get("last_message_ids") or []) + ids))
+    changed = merged != state.get("last_message_ids", [])
+    state["last_message_ids"] = merged
+    return changed
 
 
 def main() -> int:
@@ -305,23 +472,29 @@ def main() -> int:
     fs.auth()
 
     messages = fs.list_messages(chat_id, state.get("last_create_time"))
-    user_messages = [
-        m for m in messages
-        if (m.get("sender") or {}).get("sender_type") == "user"
-    ]
-    log(f"history fetched: {len(messages)} messages, {len(user_messages)} from user")
+    user_messages, cursor_migrated = select_new_user_messages(messages, state)
+    log(f"history fetched: {len(messages)} messages, {len(user_messages)} new user messages")
 
     if state.get("last_create_time") is None:
         # Bootstrap: never interrogate the user about old history.
-        newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
+        newest = max(
+            (int(m.get("create_time", "0")) for m in messages),
+            default=int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000),
+        )
         state["last_create_time"] = str(newest)
+        state["last_message_ids"] = [
+            str(m.get("message_id", ""))
+            for m in messages
+            if int(m.get("create_time", "0")) == newest and m.get("message_id")
+        ]
         log("bootstrap: starting from the latest message; history skipped")
         if not dry_run:
             save_state(inbox_token, state, state_sha)
         return 0
 
     pending = state.get("pending")
-    state_changed = False
+    course_pdf_marker = state.get("course_pdf_marker")
+    state_changed = cursor_migrated
 
     for msg in user_messages:
         message_id = msg.get("message_id", "")
@@ -331,8 +504,24 @@ def main() -> int:
         except ValueError:
             content = {}
 
+        marker_message, marker_pdf_message, next_course_pdf_marker = advance_course_pdf_marker(
+            course_pdf_marker, msg, content
+        )
+        if next_course_pdf_marker != course_pdf_marker:
+            course_pdf_marker = next_course_pdf_marker
+            state_changed = True
+
         if msg_type == "text":
             text = str(content.get("text", "") or "")
+            if marker_message:
+                state_changed = True
+                log("input: one-shot course PDF marker")
+                if not dry_run:
+                    fs.reply(message_id, "✅ 已识别为课程资料备注。请紧接着发送 PDF，无需修改文件名；该备注只对下一条 PDF 生效。")
+                continue
+            if course_pdf_marker:
+                course_pdf_marker = None
+                state_changed = True
             url = find_bilibili_url(text)
             if url:
                 override = bool(pending)
@@ -355,6 +544,10 @@ def main() -> int:
                     if not dry_run:
                         fs.reply(message_id, Q1_HINT)
                     continue
+                if pending.get("kind") == "board_image" and (not parsed[0] or not parsed[1]):
+                    if not dry_run:
+                        fs.reply(message_id, "板书图片必须填写课程名和讲次名，请按【课程名 讲次名】回复。")
+                    continue
                 pending["course"], pending["lecture"] = parsed
                 pending["stage"] = "q2"
                 state_changed = True
@@ -374,6 +567,22 @@ def main() -> int:
                 pending["title"] = title
                 course, lecture = effective_names(pending)
                 log(f"q2 answered: title auto={not title}")
+                if pending["kind"] == "board_image":
+                    inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
+                    if not inbox_root.is_dir():
+                        raise RuntimeError("课程收件箱未检出；无法保存板书图片")
+                    if dry_run:
+                        log("dry-run: board image download and write skipped")
+                    else:
+                        try:
+                            rel = save_board_image(fs, pending, title, inbox_root)
+                            fs.reply(message_id, f"✅ 板书图片已接收并整理，正在写入课程资料库：{rel}")
+                        except Exception as exc:
+                            log(f"board image archive failed: {exc}")
+                            fs.reply(message_id, f"⚠️ 板书图片归档失败：{str(exc)[:180]}")
+                    pending = None
+                    state_changed = True
+                    continue
                 if dry_run:
                     log("dry-run: dispatch skipped")
                     pending = None
@@ -399,12 +608,73 @@ def main() -> int:
             # stray text with nothing pending: stay silent
             continue
 
+        if msg_type == "image":
+            image_key = str(content.get("image_key", "") or "")
+            if not image_key:
+                log("image message without image_key; skipped")
+                continue
+            override = bool(pending)
+            pending = {
+                "stage": "q1", "kind": "board_image",
+                "file_message_id": message_id, "file_key": image_key,
+                "file_name": "板书图片", "source_message_id": message_id,
+                "asked_at": now_iso(),
+            }
+            state_changed = True
+            log("input: board image" + (" (override)" if override else ""))
+            if not dry_run:
+                fs.reply(message_id, q1_text("board_image", "板书图片", override))
+            continue
+
         if msg_type == "file":
             file_name = str(content.get("file_name", "") or "")
             file_key = str(content.get("file_key", "") or "")
             ext = Path(file_name).suffix.lower()
+            marked_course_pdf = course_pdf_marker_applies_to_message(
+                course_pdf_marker, msg_type, file_name, msg.get("create_time", "0")
+            )
+            named_course_pdf = (
+                ext == ".pdf"
+                and Path(file_name).stem.lower().startswith(("课程_", "course_"))
+            )
+            if ext == ".pdf" and (named_course_pdf or marked_course_pdf):
+                course_pdf_marker = None
+                state_changed = True
+                try:
+                    if not file_key:
+                        raise RuntimeError("飞书文件消息缺少 file_key")
+                    payload = fs.download_resource(message_id, file_key, "file")
+                    if not payload.startswith(b"%PDF-"):
+                        raise RuntimeError("下载内容不是有效 PDF")
+                    if len(payload) > 100 * 1024 * 1024:
+                        raise RuntimeError("课程 PDF 超过 100 MiB 上限")
+                    stem = Path(file_name).stem
+                    candidate = sanitize_slug(stem).lower().replace("_", "-")
+                    if marked_course_pdf:
+                        book_id = "course-book-" + hashlib.sha256(payload).hexdigest()[:12]
+                    elif re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", candidate):
+                        book_id = candidate
+                    else:
+                        book_id = "course-book-" + hashlib.sha256(payload).hexdigest()[:12]
+                    book_dir = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve() / "books" / book_id
+                    target = book_dir / "original.pdf"
+                    if target.exists():
+                        raise FileExistsError(f"课程教材 ID 已存在：{book_id}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(payload)
+                    log("input: course reference PDF archived")
+                    if not dry_run:
+                        fs.reply(message_id, f"✅ 课程参考 PDF 已接收，正在写入课程资料库：books/{book_id}/original.pdf")
+                except Exception as exc:
+                    log(f"course PDF archive failed: {exc}")
+                    if not dry_run:
+                        fs.reply(message_id, f"⚠️ 课程 PDF 归档失败：{str(exc)[:180]}")
+                continue
+            if course_pdf_marker:
+                course_pdf_marker = None
+                state_changed = True
             if ext not in MEDIA_EXTS:
-                continue  # PDF -> translation lane; other types -> ignored
+                continue  # 普通 PDF 走教材翻译 lane；其他类型忽略
             override = bool(pending)
             pending = {
                 "stage": "q1",
@@ -424,13 +694,12 @@ def main() -> int:
         # audio(voice)/image/post/...: not claimed by this lane
         continue
 
-    newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
-    if newest:
-        state["last_create_time"] = str(newest)
+    watermark_advanced = advance_message_watermark(messages, state)
     state["pending"] = pending
-    state["updated_at"] = now_iso()
-    if state_changed or newest:
-        log("state " + ("changed" if state_changed else "watermark advanced"))
+    state["course_pdf_marker"] = course_pdf_marker
+    if state_changed or watermark_advanced:
+        state["updated_at"] = now_iso()
+        log("state changed" if state_changed else "watermark advanced")
         if not dry_run:
             save_state(inbox_token, state, state_sha)
     else:

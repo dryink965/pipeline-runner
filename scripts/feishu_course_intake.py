@@ -604,11 +604,19 @@ def main() -> int:
                 state_changed = True
             if pending and pending.get("kind") == "board_image" and pending.get("stage") == "board_batch":
                 if is_board_batch_close(text):
-                    count = int(pending.get("saved_count", 0))
-                    pending = None
-                    state_changed = True
-                    if not dry_run:
-                        fs.reply(message_id, f"✅ 本讲板书图片收集完成，共归档 {count} 张。")
+                    inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
+                    try:
+                        remaining = [] if dry_run else save_board_images(fs, pending, inbox_root)
+                        count = int(pending.get("saved_count", 0)) + len(remaining)
+                        pending = None
+                        state_changed = True
+                        if not dry_run:
+                            fs.reply(message_id, f"✅ 本讲板书图片收集完成，共归档 {count} 张。")
+                    except Exception as exc:
+                        state_changed = True
+                        log(f"board batch close blocked by unsaved images: {exc}")
+                        if not dry_run:
+                            fs.reply(message_id, f"⚠️ 还有图片未成功归档，批次暂不关闭：{str(exc)[:140]}。请重新发送失败图片后再结束。")
                 elif not dry_run:
                     fs.reply(message_id, "当前正在收集这一讲的板书图片。请继续发送图片；全部发完后回复【结束板书上传】。")
                 continue

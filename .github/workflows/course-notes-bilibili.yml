@@ -88,14 +88,15 @@ jobs:
           git -C inbox-checkout config user.name "course-notes-runner"
           git -C inbox-checkout config user.email "course-notes-runner@users.noreply.github.com"
 
-      - name: Resolve course/lecture and fetch video title
+      - name: Resolve course/lecture and seed bilibili cookie
         env:
           BILIBILI_URL: ${{ inputs.bilibili_url }}
           INPUT_COURSE: ${{ inputs.course }}
           INPUT_LECTURE: ${{ inputs.lecture }}
         run: |
           # Bilibili anti-bot (HTTP 412 on datacenter IPs): seed a buvid cookie
-          # once and reuse it for every yt-dlp call in this run.
+          # once and keep ALL yt-dlp webpage fetches to ONE per run (the title
+          # is captured during the download call itself).
           python3 - <<'PY'
           import json, os, random, urllib.request, uuid
           ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
@@ -122,8 +123,8 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"BILI_COOKIE_FILE={path}\n")
           PY
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import datetime, os, re, subprocess
+          python3 - <<'PY'
+          import datetime, os, re
           url = os.environ["BILIBILI_URL"].strip()
           if not re.match(r"^https?://", url):
               raise SystemExit("bilibili_url must be an http(s) URL")
@@ -133,24 +134,12 @@ jobs:
               raise SystemExit("invalid course slug")
           if lecture and (lecture in {".", ".."} or "/" in lecture or "\\" in lecture):
               raise SystemExit("invalid lecture slug")
-          ytdlp = ["python", "-m", "yt_dlp", "--no-playlist", "--skip-download",
-                   "--no-warnings"]
-          if os.environ.get("BILI_COOKIE_FILE") and os.path.isfile(os.environ["BILI_COOKIE_FILE"]):
-              ytdlp += ["--cookies", os.environ["BILI_COOKIE_FILE"]]
-          ytdlp += ["--print", "title", url]
-          proc = subprocess.run(ytdlp, capture_output=True, text=True, timeout=120)
-          lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-          title = lines[-1] if lines else ""
           if not lecture:
-              base = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-")[:48]
-              lecture = base or ("lecture-" + datetime.datetime.now().strftime("%Y%m%d-%H%M"))
-          print(f"course={course}")
-          print(f"lecture={lecture}")
-          safe_title = title.replace("\r", " ").replace("\n", " ").strip()
+              lecture = "lecture-" + datetime.datetime.now().strftime("%Y%m%d-%H%M")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"COURSE={course}\n")
               fh.write(f"LECTURE={lecture}\n")
-              fh.write(f"VIDEO_TITLE={safe_title}\n")
+          print(f"course={course} lecture={lecture}")
           PY
 
       - name: Download Bilibili audio and encode to 64k mono mp3
@@ -168,8 +157,9 @@ jobs:
           dl_ok=0
           for dl_attempt in 1 2 3; do
             echo "yt-dlp download attempt ${dl_attempt}/3"
-            python -m yt_dlp "${YTDLP_ARGS[@]}" -o "$DEST/source.%(ext)s" "$BILIBILI_URL" \
-              > "$RUNNER_TEMP/ytdlp.log" 2>&1 && { dl_ok=1; break; }
+            python -m yt_dlp "${YTDLP_ARGS[@]}" --print title --no-simulate \
+              -o "$DEST/source.%(ext)s" "$BILIBILI_URL" \
+              > "$RUNNER_TEMP/ytdlp-title.txt" 2> "$RUNNER_TEMP/ytdlp.log" && { dl_ok=1; break; }
             if [ "$dl_attempt" -lt 3 ]; then sleep 20; fi
           done
           if [ "$dl_ok" -ne 1 ]; then
@@ -177,6 +167,11 @@ jobs:
             tail -4 "$RUNNER_TEMP/ytdlp.log"
             exit 1
           fi
+          VIDEO_TITLE=$(grep -v '^[[:space:]]*$' "$RUNNER_TEMP/ytdlp-title.txt" | tail -1 | tr -d '\r' || true)
+          echo "video title captured (${#VIDEO_TITLE} chars)"
+          {
+            echo "VIDEO_TITLE=$VIDEO_TITLE"
+          } >> "$GITHUB_ENV"
           SRC=$(ls "$DEST"/source.* 2>/dev/null | head -n 1)
           test -n "$SRC" || { echo "::error::no media downloaded"; exit 1; }
           DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC")

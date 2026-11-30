@@ -24,6 +24,33 @@ class CourseIntakeTests(unittest.TestCase):
         self.assertEqual(module.parse_course_lecture("最优化理论 #"), ("最优化理论", ""))
         self.assertIsNone(module.parse_course_lecture("../escape lecture"))
 
+    def test_cursor_filters_messages_replayed_by_second_precision_api(self):
+        state = {"last_create_time": "1000", "last_message_ids": ["old"]}
+        messages = [
+            {"message_id": "old", "create_time": "1000", "sender": {"sender_type": "user"}},
+            {"message_id": "new", "create_time": "1001", "sender": {"sender_type": "user"}},
+            {"message_id": "bot", "create_time": "1002", "sender": {"sender_type": "app"}},
+        ]
+        selected, migrated = module.select_new_user_messages(messages, state)
+        self.assertFalse(migrated)
+        self.assertEqual([m["message_id"] for m in selected], ["new"])
+        self.assertTrue(module.advance_message_watermark(messages, state))
+        self.assertEqual(state["last_create_time"], "1002")
+        self.assertEqual(state["last_message_ids"], ["bot"])
+        selected_again, _ = module.select_new_user_messages(messages, state)
+        self.assertEqual(selected_again, [])
+
+    def test_cursor_migration_skips_old_watermark_message(self):
+        state = {"last_create_time": "1000"}
+        messages = [
+            {"message_id": "old", "create_time": "1000", "sender": {"sender_type": "user"}},
+            {"message_id": "new", "create_time": "1001", "sender": {"sender_type": "user"}},
+        ]
+        selected, migrated = module.select_new_user_messages(messages, state)
+        self.assertTrue(migrated)
+        self.assertEqual(state["last_message_ids"], ["old"])
+        self.assertEqual([m["message_id"] for m in selected], ["new"])
+
     def test_bilibili_url_detection(self):
         self.assertEqual(
             module.find_bilibili_url("课程链接 https://www.bilibili.com/video/BV123"),

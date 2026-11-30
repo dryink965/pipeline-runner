@@ -153,6 +153,7 @@ jobs:
         if: steps.preflight.outputs.ready == 'true'
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.ref_name }}
           path: runner-self
 
       - name: Check out private course inbox

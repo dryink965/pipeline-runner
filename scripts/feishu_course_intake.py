@@ -358,6 +358,48 @@ def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
     return True, ""
 
 
+def select_new_user_messages(messages: list[dict], state: dict) -> tuple[list[dict], bool]:
+    """Filter the inclusive, second-granularity Feishu query by millisecond watermark."""
+    watermark = int(state.get("last_create_time") or 0)
+    migrated = "last_message_ids" not in state
+    if migrated:
+        state["last_message_ids"] = [
+            str(m.get("message_id", ""))
+            for m in messages
+            if int(m.get("create_time", "0")) == watermark and m.get("message_id")
+        ]
+    seen = set(state.get("last_message_ids") or [])
+    selected = []
+    for message in messages:
+        if (message.get("sender") or {}).get("sender_type") != "user":
+            continue
+        timestamp = int(message.get("create_time", "0"))
+        message_id = str(message.get("message_id", ""))
+        if timestamp > watermark or (timestamp == watermark and message_id not in seen):
+            selected.append(message)
+    return selected, migrated
+
+
+def advance_message_watermark(messages: list[dict], state: dict) -> bool:
+    previous = int(state.get("last_create_time") or 0)
+    newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
+    if newest < previous or newest == 0:
+        return False
+    ids = [
+        str(m.get("message_id", ""))
+        for m in messages
+        if int(m.get("create_time", "0")) == newest and m.get("message_id")
+    ]
+    if newest > previous:
+        state["last_create_time"] = str(newest)
+        state["last_message_ids"] = ids
+        return True
+    merged = list(dict.fromkeys((state.get("last_message_ids") or []) + ids))
+    changed = merged != state.get("last_message_ids", [])
+    state["last_message_ids"] = merged
+    return changed
+
+
 def main() -> int:
     app_id = os.environ.get("FEISHU_APP_ID", "")
     app_secret = os.environ.get("FEISHU_APP_SECRET", "")
@@ -378,23 +420,25 @@ def main() -> int:
     fs.auth()
 
     messages = fs.list_messages(chat_id, state.get("last_create_time"))
-    user_messages = [
-        m for m in messages
-        if (m.get("sender") or {}).get("sender_type") == "user"
-    ]
-    log(f"history fetched: {len(messages)} messages, {len(user_messages)} from user")
+    user_messages, cursor_migrated = select_new_user_messages(messages, state)
+    log(f"history fetched: {len(messages)} messages, {len(user_messages)} new user messages")
 
     if state.get("last_create_time") is None:
         # Bootstrap: never interrogate the user about old history.
         newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
         state["last_create_time"] = str(newest)
+        state["last_message_ids"] = [
+            str(m.get("message_id", ""))
+            for m in messages
+            if int(m.get("create_time", "0")) == newest and m.get("message_id")
+        ]
         log("bootstrap: starting from the latest message; history skipped")
         if not dry_run:
             save_state(inbox_token, state, state_sha)
         return 0
 
     pending = state.get("pending")
-    state_changed = False
+    state_changed = cursor_migrated
 
     for msg in user_messages:
         message_id = msg.get("message_id", "")
@@ -564,13 +608,11 @@ def main() -> int:
         # audio(voice)/image/post/...: not claimed by this lane
         continue
 
-    newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
-    if newest:
-        state["last_create_time"] = str(newest)
+    watermark_advanced = advance_message_watermark(messages, state)
     state["pending"] = pending
-    state["updated_at"] = now_iso()
-    if state_changed or newest:
-        log("state " + ("changed" if state_changed else "watermark advanced"))
+    if state_changed or watermark_advanced:
+        state["updated_at"] = now_iso()
+        log("state changed" if state_changed else "watermark advanced")
         if not dry_run:
             save_state(inbox_token, state, state_sha)
     else:

@@ -245,8 +245,10 @@ def q1_text(kind: str, file_name: str, override: bool) -> str:
             f"录音《{file_name}》")
     return (
         f"{head}{what}。\n"
-        "请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）。\n"
-        "哪一部分不确定，就用 # 代替（只发一个 # 就是全部自动取名）。"
+        ("请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）；板书图片必须填写两项。"
+         if kind == "board_image" else
+         "请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）。\n"
+         "哪一部分不确定，就用 # 代替（只发一个 # 就是全部自动取名）。")
     )
 
 
@@ -395,6 +397,10 @@ def main() -> int:
                     if not dry_run:
                         fs.reply(message_id, Q1_HINT)
                     continue
+                if pending.get("kind") == "board_image" and (not parsed[0] or not parsed[1]):
+                    if not dry_run:
+                        fs.reply(message_id, "板书图片必须填写课程名和讲次名，请按【课程名 讲次名】回复。")
+                    continue
                 pending["course"], pending["lecture"] = parsed
                 pending["stage"] = "q2"
                 state_changed = True
@@ -421,8 +427,12 @@ def main() -> int:
                     if dry_run:
                         log("dry-run: board image download and write skipped")
                     else:
-                        rel = save_board_image(fs, pending, title, inbox_root)
-                        fs.reply(message_id, f"✅ 板书图片已归档：{rel}")
+                        try:
+                            rel = save_board_image(fs, pending, title, inbox_root)
+                            fs.reply(message_id, f"✅ 板书图片已归档：{rel}")
+                        except Exception as exc:
+                            log(f"board image archive failed: {exc}")
+                            fs.reply(message_id, f"⚠️ 板书图片归档失败：{str(exc)[:180]}")
                     pending = None
                     state_changed = True
                     continue

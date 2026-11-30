@@ -31,6 +31,7 @@ jobs:
           ref: main
 
       - name: Check out private course inbox
+        id: checkout_inbox
         uses: actions/checkout@v4
         with:
           repository: dryink965/course-notes-inbox
@@ -67,7 +68,7 @@ jobs:
           python scripts/parse_course_textbooks.py "${ARGS[@]}"
 
       - name: Persist manifest, parsed volumes and local quota ledger
-        if: always()
+        if: always() && steps.checkout_inbox.outcome == 'success'
         env:
           BOOK_ID: ${{ inputs.book_id }}
           INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}

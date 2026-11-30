@@ -429,7 +429,7 @@ def main() -> int:
                     else:
                         try:
                             rel = save_board_image(fs, pending, title, inbox_root)
-                            fs.reply(message_id, f"✅ 板书图片已归档：{rel}")
+                            fs.reply(message_id, f"✅ 板书图片已接收并整理，正在写入课程资料库：{rel}")
                         except Exception as exc:
                             log(f"board image archive failed: {exc}")
                             fs.reply(message_id, f"⚠️ 板书图片归档失败：{str(exc)[:180]}")
@@ -504,7 +504,7 @@ def main() -> int:
                     target.write_bytes(payload)
                     log("input: course reference PDF archived")
                     if not dry_run:
-                        fs.reply(message_id, f"✅ 课程参考 PDF 已归档：books/{book_id}/original.pdf")
+                        fs.reply(message_id, f"✅ 课程参考 PDF 已接收，正在写入课程资料库：books/{book_id}/original.pdf")
                 except Exception as exc:
                     log(f"course PDF archive failed: {exc}")
                     if not dry_run:

@@ -501,7 +501,21 @@ jobs:
             echo "inbox already contains this lecture; nothing to commit"
           else
             git commit -m "ingest: course lecture ${COURSE}/${LECTURE} [skip ci]"
-            git push "https://x-access-token:${INBOX_TOKEN}@github.com/dryink965/course-notes-inbox.git" HEAD:main
+            push_ok=0
+            for push_attempt in 1 2 3 4; do
+              git fetch origin main
+              git rebase origin/main || git rebase --abort
+              if git push "https://x-access-token:${INBOX_TOKEN}@github.com/dryink965/course-notes-inbox.git" HEAD:main; then
+                push_ok=1
+                break
+              fi
+              echo "inbox push attempt ${push_attempt} raced with a concurrent update; retrying after 15s"
+              sleep 15
+            done
+            if [ "$push_ok" -ne 1 ]; then
+              echo "::error::could not push to inbox after retries (concurrent updates)"
+              exit 1
+            fi
             echo "raw audio archived to the private inbox repo"
           fi
 
@@ -785,7 +799,21 @@ jobs:
             echo "website already contains this exact lecture package; no commit required"
           else
             git commit -m "publish: course lecture package [skip ci]"
-            git push origin HEAD:main
+            push_ok=0
+            for push_attempt in 1 2 3 4; do
+              git fetch origin main
+              git rebase origin/main || git rebase --abort
+              if git push origin HEAD:main; then
+                push_ok=1
+                break
+              fi
+              echo "site push attempt ${push_attempt} raced with a concurrent update; retrying after 15s"
+              sleep 15
+            done
+            if [ "$push_ok" -ne 1 ]; then
+              echo "::error::could not push to the site repo after retries (concurrent updates)"
+              exit 1
+            fi
             echo "published to course-notes-site-v3/main; Cloudflare Pages deploys automatically"
           fi
 

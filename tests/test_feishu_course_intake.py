@@ -51,6 +51,15 @@ class CourseIntakeTests(unittest.TestCase):
         self.assertEqual(state["last_message_ids"], ["old"])
         self.assertEqual([m["message_id"] for m in selected], ["new"])
 
+    def test_course_pdf_marker_is_exact_and_one_shot(self):
+        self.assertTrue(module.is_course_pdf_marker(" 课程_ "))
+        self.assertTrue(module.is_course_pdf_marker("COURSE_"))
+        self.assertFalse(module.is_course_pdf_marker("这本是课程_资料"))
+        marker = {"message_id": "note1", "create_time": "1000"}
+        self.assertTrue(module.course_pdf_marker_is_fresh(marker, "1801000"))
+        self.assertFalse(module.course_pdf_marker_is_fresh(marker, "1801001"))
+        self.assertFalse(module.course_pdf_marker_is_fresh(marker, "999"))
+
     def test_bilibili_url_detection(self):
         self.assertEqual(
             module.find_bilibili_url("课程链接 https://www.bilibili.com/video/BV123"),

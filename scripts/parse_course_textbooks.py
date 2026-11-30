@@ -73,18 +73,27 @@ def reserve_daily_pages(inbox: Path, book_id: str, pages: int) -> tuple[bool, Pa
         "reserved_pages": 0, "books": {},
     }
     if book_id in ledger.get("books", {}):
+        entry = ledger["books"][book_id]
+        attempts = int(entry.get("attempts", 1))
+        if attempts >= 2:
+            return False, ledger_path
+        entry["attempts"] = attempts + 1
+        entry["status"] = "retry_reserved"
+        entry["updated_at"] = now_iso()
+        atomic_json(ledger_path, ledger)
         return True, ledger_path
     if int(ledger.get("reserved_pages", 0)) + pages > DAILY_PAGE_BUDGET:
         return False, ledger_path
     ledger["reserved_pages"] = int(ledger.get("reserved_pages", 0)) + pages
-    ledger.setdefault("books", {})[book_id] = {"pages": pages, "reserved_at": now_iso(), "status": "reserved"}
+    ledger.setdefault("books", {})[book_id] = {"pages": pages, "attempts": 1, "reserved_at": now_iso(), "status": "reserved"}
     atomic_json(ledger_path, ledger)
     return True, ledger_path
 
 
-def update_ledger(inbox: Path, book_id: str, status: str) -> None:
-    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    ledger_path = inbox / "_quota" / f"mineru-local-{day}.json"
+def update_ledger(inbox: Path, book_id: str, status: str, ledger_path: Path | None = None) -> None:
+    if ledger_path is None:
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        ledger_path = inbox / "_quota" / f"mineru-local-{day}.json"
     if not ledger_path.is_file():
         return
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
@@ -130,13 +139,13 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
         manifest["mineru"] = {
             "status": "pending_quota", "model_version": "basic-local",
             "page_count": page_count, "daily_page_budget": DAILY_PAGE_BUDGET,
-            "reason": "daily_page_budget_exceeded", "updated_at": now_iso(),
+            "reason": "daily_page_budget_or_retry_cap_exceeded", "updated_at": now_iso(),
         }
         atomic_json(manifest_path, manifest)
         print(f"{book_id}: {page_count} pages deferred; daily local MinerU budget is {DAILY_PAGE_BUDGET}")
         return 0
 
-    attempt_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    attempt_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     attempt_root = book_dir / "parsed" / f"attempt_{attempt_id}"
     manifest["original_page_count"] = page_count
     manifest["original_retained"] = True
@@ -197,6 +206,8 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
                     "full_md_bytes": (volume_dir / "full.md").stat().st_size,
                     "json_files": len(list(volume_dir.rglob("*.json"))),
                 })
+                manifest["mineru"]["volumes"] = list(parsed_records)
+                atomic_json(manifest_path, manifest)
                 print(f"Parsed {book_id} volume {number}: pages {page_start}-{page_end}")
 
         expected_start = 1
@@ -218,7 +229,7 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
             "note": "OCR correctness and visual completeness still require human review",
         }
         atomic_json(manifest_path, manifest)
-        update_ledger(inbox, book_id, "completed")
+        update_ledger(inbox, book_id, "completed", ledger_path)
         return 0
     except Exception as exc:
         manifest["mineru"] = {
@@ -227,7 +238,7 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
             "error_type": type(exc).__name__, "error": str(exc)[:2000],
         }
         atomic_json(manifest_path, manifest)
-        update_ledger(inbox, book_id, "failed")
+        update_ledger(inbox, book_id, "failed", ledger_path)
         raise
 
 

@@ -35,7 +35,7 @@ def sha256_file(path: Path) -> str:
 def atomic_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
     temporary.replace(path)
 
 
@@ -95,7 +95,7 @@ def update_ledger(inbox: Path, book_id: str, status: str) -> None:
 
 
 def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
-    if not book_id or any(char in book_id for char in "/\\\\") or book_id in {".", ".."}:
+    if not book_id or "/" in book_id or chr(92) in book_id or book_id in {".", ".."}:
         raise ValueError("Invalid book_id")
     book_dir = inbox / "books" / book_id
     manifest_path = book_dir / "manifest.json"

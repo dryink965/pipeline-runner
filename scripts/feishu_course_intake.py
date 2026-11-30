@@ -8,13 +8,12 @@ in the same p2p chat. This lane claims:
   - image messages, assigned to a course/lecture and stored under inbox/.../board/
   - course reference PDFs prefixed with 课程_ or course_, stored under books/<book-id>/
 
-Interaction protocol (user-facing, two questions then it runs):
-  user:  <bilibili link>  or  <audio/video file>  or  <board image>
-  bot :  ✅ 已收到… 请回复【课程名 讲次名】（空格隔开；哪部分不确定就用 # 代替）
-  user:  微分几何 第02讲            (or "#", or "微分几何 #")
-  bot :  已记录… 请回复本讲标题；不确定就回复 # 自动取名。
-  user:  第二讲：空间曲线的曲率      (or "#")
-  bot :  🚀 开跑… 完成或失败都会在这里回复。
+Interaction protocol:
+  - recordings/Bilibili: course + lecture, then one lecture title
+  - board images: send one or more image messages, answer course + lecture once,
+    keep sending images, then send “结束板书上传” to close the batch.
+  Board images never ask for per-image or per-lecture titles; the existing
+  lecture.yaml is the source of lecture metadata.
 
 State lives in the PRIVATE course-notes-inbox repo:
   incoming/feishu_course_state.json   (Contents API, commit message [skip ci])
@@ -275,9 +274,18 @@ Q1_HINT = (
 )
 
 Q2_TEXT = (
-    "已记录：课程《{course}》讲次《{lecture}》。\n"
-    "请回复本讲的标题；不确定就回复 # 自动取名。"
+    "已记录：课程《{course}》讲次《{lecture}》。\\n"
+    "请回复本讲标题；不确定就回复 # 自动取名。"
 )
+
+BOARD_BATCH_CLOSE = {"结束板书上传", "板书上传完成", "完成板书上传", "结束上传"}
+
+def is_board_batch_close(text: str) -> bool:
+    return str(text or "").strip() in BOARD_BATCH_CLOSE
+
+def board_image_item(message_id: str, image_key: str) -> dict:
+    return {"file_message_id": str(message_id), "file_key": str(image_key)}
+
 
 RUN_TEXT = (
     "🚀 开跑：课程《{course}》讲次《{lecture}》标题《{title}》。\n"
@@ -363,6 +371,24 @@ def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) ->
     meta_text = meta_text.rstrip() + f"\n# Feishu board image update: {pending['file_message_id']}\n"
     meta.write_text(meta_text, encoding="utf-8")
     return str(target.relative_to(inbox_root))
+
+
+def save_board_images(fs: Feishu, pending: dict, inbox_root: Path) -> list[str]:
+    """Save every image in a board batch; repeated calls are idempotent."""
+    saved = []
+    images = pending.get("images") or []
+    if not images and pending.get("file_message_id"):
+        images = [pending]
+    for item in images:
+        image_pending = {
+            "course": pending.get("course", ""),
+            "lecture": pending.get("lecture", ""),
+            "file_message_id": item["file_message_id"],
+            "file_key": item["file_key"],
+        }
+        saved.append(save_board_image(fs, image_pending, "", inbox_root))
+    return saved
+
 
 def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
     inputs: dict = {"course_name": "", "lecture_title": title}
@@ -557,6 +583,16 @@ def main() -> int:
             if course_pdf_marker:
                 course_pdf_marker = None
                 state_changed = True
+            if pending and pending.get("kind") == "board_image" and pending.get("stage") == "board_batch":
+                if is_board_batch_close(text):
+                    count = int(pending.get("saved_count", 0))
+                    pending = None
+                    state_changed = True
+                    if not dry_run:
+                        fs.reply(message_id, f"✅ 本讲板书图片收集完成，共归档 {count} 张。")
+                elif not dry_run:
+                    fs.reply(message_id, "当前正在收集这一讲的板书图片。请继续发送图片；全部发完后回复【结束板书上传】。")
+                continue
             url = find_bilibili_url(text)
             if url:
                 override = bool(pending)
@@ -588,6 +624,28 @@ def main() -> int:
                 state_changed = True
                 course, lecture = effective_names(pending)
                 log("q1 ok: course/lecture recorded (auto parts allowed)")
+                if pending.get("kind") == "board_image":
+                    inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
+                    if not inbox_root.is_dir():
+                        if not dry_run:
+                            fs.reply(message_id, "⚠️ 课程收件箱不可用；图片仍待归档，请稍后重试。")
+                        continue
+                    try:
+                        saved = [] if dry_run else save_board_images(fs, pending, inbox_root)
+                        pending["stage"] = "board_batch"
+                        pending["saved_count"] = int(pending.get("saved_count", 0)) + len(saved)
+                        pending["images"] = []
+                        state_changed = True
+                        if not dry_run:
+                            fs.reply(
+                                message_id,
+                                f"✅ 已归档本批 {len(saved)} 张板书图片。你可以继续发送同一讲的图片；全部发完后回复【结束板书上传】。",
+                            )
+                    except Exception as exc:
+                        log(f"board image batch archive failed: {exc}")
+                        if not dry_run:
+                            fs.reply(message_id, f"⚠️ 板书图片归档未完成：{str(exc)[:160]}。请重新回复课程名和讲次名重试。")
+                    continue
                 if not dry_run:
                     fs.reply(
                         message_id,
@@ -603,20 +661,16 @@ def main() -> int:
                 course, lecture = effective_names(pending)
                 log(f"q2 answered: title auto={not title}")
                 if pending["kind"] == "board_image":
-                    inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
-                    if not inbox_root.is_dir():
-                        raise RuntimeError("课程收件箱未检出；无法保存板书图片")
-                    if dry_run:
-                        log("dry-run: board image download and write skipped")
-                    else:
-                        try:
-                            rel = save_board_image(fs, pending, title, inbox_root)
-                            fs.reply(message_id, f"✅ 板书图片已接收并整理，正在写入课程资料库：{rel}")
-                        except Exception as exc:
-                            log(f"board image archive failed: {exc}")
-                            fs.reply(message_id, f"⚠️ 板书图片归档失败：{str(exc)[:180]}")
-                    pending = None
+                    # Backward compatibility for a state created by the old title prompt.
+                    pending["stage"] = "board_batch"
+                    pending["images"] = pending.get("images") or (
+                        [board_image_item(pending["file_message_id"], pending["file_key"])]
+                        if pending.get("file_message_id") else []
+                    )
+                    pending["saved_count"] = int(pending.get("saved_count", 0))
                     state_changed = True
+                    if not dry_run:
+                        fs.reply(message_id, "板书图片不需要单独标题。我会按现有课程和讲次归档；继续发送图片，完成后回复【结束板书上传】。")
                     continue
                 if dry_run:
                     log("dry-run: dispatch skipped")
@@ -648,18 +702,48 @@ def main() -> int:
             if not image_key:
                 log("image message without image_key; skipped")
                 continue
-            override = bool(pending)
+            item = board_image_item(message_id, image_key)
+            if pending and pending.get("kind") == "board_image":
+                if pending.get("stage") == "q1":
+                    pending.setdefault("images", []).append(item)
+                    state_changed = True
+                    log("input: board image added to pending batch")
+                    if not dry_run:
+                        fs.reply(message_id, f"已加入本批板书图片（当前 {len(pending['images'])} 张）；请一次性回复课程名和讲次名即可。")
+                elif pending.get("stage") == "board_batch":
+                    inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
+                    try:
+                        one = {
+                            "course": pending.get("course", ""),
+                            "lecture": pending.get("lecture", ""),
+                            "file_message_id": message_id,
+                            "file_key": image_key,
+                        }
+                        rel = "" if dry_run else save_board_image(fs, one, "", inbox_root)
+                        pending["saved_count"] = int(pending.get("saved_count", 0)) + (0 if dry_run else 1)
+                        state_changed = True
+                        log("input: board image appended to active lecture batch")
+                        if not dry_run:
+                            fs.reply(message_id, f"✅ 已加入本讲板书（累计 {pending['saved_count']} 张）：{rel}。继续发送即可，完成后回复【结束板书上传】。")
+                    except Exception as exc:
+                        log(f"board image append failed: {exc}")
+                        if not dry_run:
+                            fs.reply(message_id, f"⚠️ 这张图片未能归档：{str(exc)[:160]}")
+                continue
+            if pending:
+                if not dry_run:
+                    fs.reply(message_id, "⚠️ 你还有一项课程资料正在处理。请先完成它，再发送板书图片；当前图片未覆盖原任务。")
+                continue
             pending = {
                 "stage": "q1", "kind": "board_image",
-                "file_message_id": message_id, "file_key": image_key,
-                "file_name": "板书图片", "source_message_id": message_id,
+                "images": [item], "saved_count": 0,
+                "source_message_id": message_id,
                 "asked_at": now_iso(),
             }
             state_changed = True
-            log("input: board image" + (" (override)" if override else ""))
+            log("input: new board image batch")
             if not dry_run:
-                fs.reply(message_id, q1_text("board_image", "板书图片", override))
-            continue
+                fs.reply(message_id, "✅ 已收到板书图片。你可以连续发送本讲的其他图片；发送完后，回复一次【课程名 讲次名】即可。")
 
         if msg_type == "file":
             file_name = str(content.get("file_name", "") or "")

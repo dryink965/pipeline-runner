@@ -6,7 +6,7 @@ name: Feishu intake (runner)
 # 链条停止方式：在 Actions 页面禁用本工作流，或用 rearm=false 手动触发一次。
 # 本工作流只负责飞书统一入口；不再调度旧的 API 初译/审校链路。
 # 本仓库不含任何书籍内容；检出与回写均使用受限令牌（RUNNER_PAT）。
-# 两类项目共用同一飞书消息入口：普通 PDF → MinerU；课程_ / course_ 前缀 PDF、板书图片及课程媒体 → 课程收件箱。
+# 两类项目共用同一飞书消息入口：普通 PDF → MinerU；聊天备注“课程_”后紧接的 PDF、课程_ / course_ 前缀 PDF、板书图片及课程媒体 → 课程收件箱。
 
 on:
   workflow_dispatch:

@@ -190,9 +190,12 @@ jobs:
           git -C course-inbox config user.email "course-inbox[bot]@users.noreply.github.com"
           git -C course-inbox add -A -- inbox books incoming
           if git -C course-inbox diff --cached --quiet; then
+            echo "book_ids=" >> "$GITHUB_OUTPUT"
             echo "No new course files."
             exit 0
           fi
+          BOOK_IDS=$(git -C course-inbox diff --cached --name-only | sed -nE 's#^books/([^/]+)/original[.]pdf$#\\1#p' | sort -u | tr '\\n' ' ')
+          echo "book_ids=$BOOK_IDS" >> "$GITHUB_OUTPUT"
           git -C course-inbox commit -m "Feishu intake: add course materials"
           for attempt in 1 2 3; do
             git -C course-inbox fetch origin main
@@ -207,3 +210,15 @@ jobs:
           echo "::error::Could not publish course inbox files after 3 attempts."
           exit 1
 
+
+      - name: Dispatch local MinerU for newly archived course books
+        if: steps.course_preflight.outputs.ready == 'true' && steps.commit_course.outputs.book_ids != ''
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+          BOOK_IDS: ${{ steps.commit_course.outputs.book_ids }}
+        run: |
+          set -euo pipefail
+          for book_id in $BOOK_IDS; do
+            echo "Dispatching local MinerU parse for $book_id"
+            gh workflow run course-textbook-parse.yml --repo "$OWNER_REPO" --ref main -f "book_id=$book_id"
+          done

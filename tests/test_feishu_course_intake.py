@@ -207,6 +207,11 @@ class CourseIntakeTests(unittest.TestCase):
             self.assertEqual(module.save_board_images(MultiFakeFeishu(), pending, root), saved)
             self.assertEqual(len(list((lecture / "board").glob("*.png"))), 2)
 
+    def test_board_image_prompt_does_not_ask_for_a_title(self):
+        prompt = module.q1_text("board_image", "板书图片", False)
+        self.assertIn("课程名 讲次名", prompt)
+        self.assertNotIn("本讲标题", prompt)
+
     def test_board_batch_close_command(self):
         self.assertTrue(module.is_board_batch_close(" 结束板书上传 "))
         self.assertTrue(module.is_board_batch_close("板书上传完成"))

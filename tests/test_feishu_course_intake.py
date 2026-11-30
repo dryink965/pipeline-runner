@@ -1,0 +1,184 @@
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "feishu_course_intake.py"
+SPEC = importlib.util.spec_from_file_location("feishu_course_intake", MODULE_PATH)
+module = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(module)
+
+
+class FakeFeishu:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def download_resource(self, message_id, resource_key, resource_type):
+        self.assertions = (message_id, resource_key, resource_type)
+        return self.payload
+
+
+class CourseIntakeTests(unittest.TestCase):
+    def test_parse_course_and_lecture(self):
+        self.assertEqual(module.parse_course_lecture("最优化理论 第11讲"), ("最优化理论", "第11讲"))
+        self.assertEqual(module.parse_course_lecture("最优化理论 #"), ("最优化理论", ""))
+        self.assertIsNone(module.parse_course_lecture("../escape lecture"))
+
+    def test_cursor_filters_messages_replayed_by_second_precision_api(self):
+        state = {"last_create_time": "1000", "last_message_ids": ["old"]}
+        messages = [
+            {"message_id": "old", "create_time": "1000", "sender": {"sender_type": "user"}},
+            {"message_id": "new", "create_time": "1001", "sender": {"sender_type": "user"}},
+            {"message_id": "bot", "create_time": "1002", "sender": {"sender_type": "app"}},
+        ]
+        selected, migrated = module.select_new_user_messages(messages, state)
+        self.assertFalse(migrated)
+        self.assertEqual([m["message_id"] for m in selected], ["new"])
+        self.assertTrue(module.advance_message_watermark(messages, state))
+        self.assertEqual(state["last_create_time"], "1002")
+        self.assertEqual(state["last_message_ids"], ["bot"])
+        selected_again, _ = module.select_new_user_messages(messages, state)
+        self.assertEqual(selected_again, [])
+
+    def test_cursor_migration_skips_old_watermark_message(self):
+        state = {"last_create_time": "1000"}
+        messages = [
+            {"message_id": "old", "create_time": "1000", "sender": {"sender_type": "user"}},
+            {"message_id": "new", "create_time": "1001", "sender": {"sender_type": "user"}},
+        ]
+        selected, migrated = module.select_new_user_messages(messages, state)
+        self.assertTrue(migrated)
+        self.assertEqual(state["last_message_ids"], ["old"])
+        self.assertEqual([m["message_id"] for m in selected], ["new"])
+
+    def test_course_pdf_marker_is_exact_and_one_shot(self):
+        self.assertTrue(module.is_course_pdf_marker(" 课程_ "))
+        self.assertTrue(module.is_course_pdf_marker("COURSE_"))
+        self.assertFalse(module.is_course_pdf_marker("这本是课程_资料"))
+        marker = {"message_id": "note1", "create_time": "1000"}
+        self.assertTrue(module.course_pdf_marker_is_fresh(marker, "1801000"))
+        self.assertFalse(module.course_pdf_marker_is_fresh(marker, "1801001"))
+        self.assertFalse(module.course_pdf_marker_is_fresh(marker, "999"))
+
+    def test_course_pdf_marker_is_cancelled_by_any_non_pdf_user_message(self):
+        marker = {"message_id": "note1", "create_time": "1000"}
+        self.assertFalse(
+            module.course_pdf_marker_applies_to_message(marker, "image", "", "1001")
+        )
+        self.assertFalse(
+            module.course_pdf_marker_applies_to_message(
+                marker, "file", "recording.mp4", "1001"
+            )
+        )
+        self.assertFalse(
+            module.course_pdf_marker_applies_to_message(
+                marker, "file", "notes.pdf", "1801001"
+            )
+        )
+        self.assertTrue(
+            module.course_pdf_marker_applies_to_message(
+                marker, "file", "notes.pdf", "1001"
+            )
+        )
+
+    def test_marker_transition_consumes_only_next_user_pdf(self):
+        marker = None
+        is_marker, is_pdf, marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "note", "msg_type": "text", "create_time": "1000"},
+            {"text": "课程_"},
+        )
+        self.assertTrue(is_marker)
+        self.assertFalse(is_pdf)
+        self.assertEqual(marker["message_id"], "note")
+
+        is_marker, is_pdf, marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "other", "msg_type": "text", "create_time": "1001"},
+            {"text": "这不是 PDF"},
+        )
+        self.assertFalse(is_marker)
+        self.assertFalse(is_pdf)
+        self.assertIsNone(marker)
+
+    def test_marker_transition_accepts_pdf_and_expires_after_thirty_minutes(self):
+        marker = {"message_id": "note", "create_time": "1000"}
+        is_marker, is_pdf, next_marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "pdf", "msg_type": "file", "create_time": "1001"},
+            {"file_name": "unchanged-name.pdf"},
+        )
+        self.assertFalse(is_marker)
+        self.assertTrue(is_pdf)
+        self.assertIsNone(next_marker)
+
+        is_marker, is_pdf, next_marker = module.advance_course_pdf_marker(
+            marker,
+            {"message_id": "late", "msg_type": "file", "create_time": "1801001"},
+            {"file_name": "unchanged-name.pdf"},
+        )
+        self.assertFalse(is_marker)
+        self.assertFalse(is_pdf)
+        self.assertIsNone(next_marker)
+
+    def test_bilibili_url_detection(self):
+        self.assertEqual(
+            module.find_bilibili_url("课程链接 https://www.bilibili.com/video/BV123"),
+            "https://www.bilibili.com/video/BV123",
+        )
+        self.assertIsNone(module.find_bilibili_url("这不是链接"))
+
+    def test_board_image_is_saved_and_metadata_is_touched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lecture = root / "inbox" / "最优化理论" / "第11讲"
+            lecture.mkdir(parents=True)
+            (lecture / "audio.m4a").write_bytes(b"audio")
+            (lecture / "lecture.yaml").write_text(
+                "schema_version: 1\ncourse: 最优化理论\nlecture: 第11讲\n",
+                encoding="utf-8",
+            )
+            fs = FakeFeishu(b"\x89PNG\r\n\x1a\nimage-data")
+            pending = {
+                "course": "最优化理论",
+                "lecture": "第11讲",
+                "file_message_id": "om_test123",
+                "file_key": "img_test123",
+            }
+            relative = module.save_board_image(fs, pending, "板书", root)
+            self.assertEqual(relative, "inbox/最优化理论/第11讲/board/feishu-om_test123.png")
+            self.assertTrue((root / relative).is_file())
+            metadata = (lecture / "lecture.yaml").read_text(encoding="utf-8")
+            self.assertIn("board:", metadata)
+            self.assertIn("Feishu board image update: om_test123", metadata)
+            self.assertEqual(fs.assertions, ("om_test123", "img_test123", "image"))
+
+    def test_board_image_requires_existing_lecture_and_audio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lecture = root / "inbox" / "course" / "lecture"
+            lecture.mkdir(parents=True)
+            (lecture / "lecture.yaml").write_text("schema_version: 1\n", encoding="utf-8")
+            fs = FakeFeishu(b"\x89PNG\r\n\x1a\nimage-data")
+            pending = {"course": "course", "lecture": "lecture", "file_message_id": "m1", "file_key": "k1"}
+            with self.assertRaisesRegex(FileNotFoundError, "audio.m4a"):
+                module.save_board_image(fs, pending, "", root)
+
+    def test_board_image_limit_is_nine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lecture = root / "inbox" / "course" / "lecture"
+            board = lecture / "board"
+            board.mkdir(parents=True)
+            (lecture / "audio.m4a").write_bytes(b"audio")
+            (lecture / "lecture.yaml").write_text("board:\n  photos: board/\n", encoding="utf-8")
+            for i in range(9):
+                (board / f"existing-{i}.jpg").write_bytes(b"x")
+            fs = FakeFeishu(b"\x89PNG\r\n\x1a\nimage-data")
+            pending = {"course": "course", "lecture": "lecture", "file_message_id": "m10", "file_key": "k10"}
+            with self.assertRaisesRegex(RuntimeError, "最多接收 9 张"):
+                module.save_board_image(fs, pending, "", root)
+
+
+if __name__ == "__main__":
+    unittest.main()

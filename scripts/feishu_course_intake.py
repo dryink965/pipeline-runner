@@ -343,6 +343,47 @@ def resolve_existing_lecture_dir(inbox_root: Path, course: str, lecture: str) ->
     return exact
 
 
+class BoardImageSourceError(ValueError):
+    """Raised when a lecture is not explicitly eligible for board-photo intake."""
+
+
+def _yaml_direct_child_scalar(content: str, section: str, key: str) -> str | None:
+    """Read a generated lecture.yaml scalar without requiring a YAML dependency."""
+    section_match = re.search(
+        rf"(?ms)^{re.escape(section)}:[ \\t]*\\r?\\n"
+        rf"((?:^[ \\t]+.*(?:\\r?\\n|$))*)",
+        content,
+    )
+    if not section_match:
+        return None
+    child = re.search(
+        rf"(?m)^  {re.escape(key)}:[ \\t]*(.*?)[ \\t]*$",
+        section_match.group(1),
+    )
+    if not child:
+        return None
+    value = child.group(1).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", "\\""}:
+        value = value[1:-1]
+    return value or None
+
+
+def validate_board_image_source(meta: Path) -> None:
+    """Allow board photos only for explicitly tagged Feishu classroom recordings."""
+    content = meta.read_text(encoding="utf-8")
+    source_type = _yaml_direct_child_scalar(content, "source", "type")
+    site_source_type = _yaml_direct_child_scalar(content, "site", "source_type")
+
+    if source_type == "bilibili" or site_source_type == "B站视频":
+        raise BoardImageSourceError(
+            "该课程来自 B站链接，不需要上传板书；本次图片未下载、未归档"
+        )
+    if source_type != "recording" or site_source_type != "课堂录音":
+        raise BoardImageSourceError(
+            "课程来源未明确标记为课堂录音；为避免误归档，本次图片未下载、未归档"
+        )
+
+
 def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) -> str:
     course = sanitize_slug(pending.get("course", ""))
     lecture = sanitize_slug(pending.get("lecture", ""))
@@ -352,6 +393,8 @@ def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) ->
     meta = lecture_dir / "lecture.yaml"
     if not meta.is_file():
         raise FileNotFoundError("该讲次尚无 lecture.yaml；请先上传课程录音和讲次配置，再发送板书图片")
+    # Enforce source policy before checking/downloading any Feishu image bytes.
+    validate_board_image_source(meta)
     audio_files = [
         path for path in lecture_dir.iterdir()
         if path.is_file() and path.suffix.lower() in AUDIO_EXTS
@@ -612,6 +655,12 @@ def main() -> int:
                         state_changed = True
                         if not dry_run:
                             fs.reply(message_id, f"✅ 本讲板书图片收集完成，共归档 {count} 张。")
+                    except BoardImageSourceError as exc:
+                        pending = None
+                        state_changed = True
+                        log(f"board batch cancelled by source policy: {exc}")
+                        if not dry_run:
+                            fs.reply(message_id, f"⚠️ {exc}；板书批次已取消。")
                     except Exception as exc:
                         state_changed = True
                         log(f"board batch close blocked by unsaved images: {exc}")
@@ -668,6 +717,12 @@ def main() -> int:
                                 message_id,
                                 f"✅ 已归档本批 {len(saved)} 张板书图片。你可以继续发送同一讲的图片；全部发完后回复【结束板书上传】。",
                             )
+                    except BoardImageSourceError as exc:
+                        pending = None
+                        state_changed = True
+                        log(f"board image rejected by source policy: {exc}")
+                        if not dry_run:
+                            fs.reply(message_id, f"⚠️ {exc}")
                     except Exception as exc:
                         pending["stage"] = "q1"
                         state_changed = True
@@ -704,6 +759,12 @@ def main() -> int:
                         state_changed = True
                         if not dry_run:
                             fs.reply(message_id, f"✅ 已归档 {len(saved)} 张板书图片。继续发送同一讲的图片，完成后回复【结束板书上传】。")
+                    except BoardImageSourceError as exc:
+                        pending = None
+                        state_changed = True
+                        log(f"legacy board image rejected by source policy: {exc}")
+                        if not dry_run:
+                            fs.reply(message_id, f"⚠️ {exc}")
                     except Exception as exc:
                         log(f"legacy board image archive failed: {exc}")
                         if not dry_run:
@@ -762,6 +823,12 @@ def main() -> int:
                         log(f"input: {len(saved)} board image(s) appended to active lecture batch")
                         if not dry_run:
                             fs.reply(message_id, f"✅ 已加入本讲板书图片（本次 {len(saved)} 张，累计 {pending['saved_count']} 张）。继续发送即可，完成后回复【结束板书上传】。")
+                    except BoardImageSourceError as exc:
+                        pending = None
+                        state_changed = True
+                        log(f"board batch cancelled by source policy: {exc}")
+                        if not dry_run:
+                            fs.reply(message_id, f"⚠️ {exc}；板书批次已取消。")
                     except Exception as exc:
                         state_changed = True
                         log(f"board image append failed: {exc}")

@@ -60,6 +60,7 @@ jobs:
           SELF_TS: ${{ steps.self.outputs.started_at }}
         run: |
           # 补发前先看是否已有比自己更新的 run（超时重试可能双发；重复链条靠这条收敛回一条）。
+          # 必须继承当前 run 的 ref：否则从开发分支手动启动后，下一轮会意外切回 main。
           ensure_next() {
             NEWER=$(gh api "repos/$OWNER_REPO/actions/workflows/feishu-inbox.yml/runs?per_page=6" \
               --jq --arg t "$SELF_TS" '[.workflow_runs[] | select(.created_at > $t)] | length' 2>/dev/null || echo 0)
@@ -67,11 +68,11 @@ jobs:
               echo "successor already dispatched (${NEWER} newer run(s)); skipping"
               return 0
             fi
-            gh workflow run feishu-inbox.yml --repo "$OWNER_REPO" --ref main -f rearm=true -f pace=true
+            gh workflow run feishu-inbox.yml --repo "$OWNER_REPO" --ref "$GITHUB_REF_NAME" -f rearm=true -f pace=true
           }
           for attempt in 1 2 3; do
             if ensure_next; then
-              echo "next heartbeat ensured (it will pace itself to the 15-minute mark)"
+              echo "next heartbeat ensured on $GITHUB_REF_NAME (it will pace itself to the 15-minute mark)"
               exit 0
             fi
             echo "dispatch attempt ${attempt} failed; retrying in 8s"

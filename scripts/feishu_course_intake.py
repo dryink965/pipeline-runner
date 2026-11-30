@@ -245,7 +245,7 @@ def q1_text(kind: str, file_name: str, override: bool) -> str:
             f"录音《{file_name}》")
     return (
         f"{head}{what}。\n"
-        ("请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）；板书图片必须填写两项。"
+        ("请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）；板书图片必须填写两项，且该讲次需先有录音和 lecture.yaml。"
          if kind == "board_image" else
          "请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）。\n"
          "哪一部分不确定，就用 # 代替（只发一个 # 就是全部自动取名）。")
@@ -499,7 +499,10 @@ def main() -> int:
             ext = Path(file_name).suffix.lower()
             if ext == ".pdf" and Path(file_name).stem.lower().startswith(("课程_", "course_")):
                 try:
-                    payload = fs.download_resource(message_id, file_key, "file")
+                    if not file_key:
+                log("course PDF message without file_key; skipped")
+                continue
+            payload = fs.download_resource(message_id, file_key, "file")
                     if not payload.startswith(b"%PDF-"):
                         raise RuntimeError("下载内容不是有效 PDF")
                     if len(payload) > 100 * 1024 * 1024:

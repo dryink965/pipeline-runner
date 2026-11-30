@@ -30,7 +30,7 @@ jobs:
           python - <<'PY'
           import yaml
           from pathlib import Path
-          for name in (".github/workflows/feishu-inbox.yml", ".github/workflows/feishu-gateway-checks.yml"):
+          for name in (".github/workflows/feishu-inbox.yml", ".github/workflows/feishu-gateway-checks.yml", ".github/workflows/course-textbook-parse.yml"):
               data = yaml.safe_load(Path(name).read_text(encoding="utf-8"))
               assert isinstance(data, dict) and isinstance(data.get("jobs"), dict), name
               print(f"YAML OK: {name}")

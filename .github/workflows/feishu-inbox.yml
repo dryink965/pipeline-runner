@@ -42,6 +42,7 @@ jobs:
       FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
       FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
       INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
+      COURSE_LANE_ENABLED: "1"
     steps:
       - name: Remember when this run started
         id: self

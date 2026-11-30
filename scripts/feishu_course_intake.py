@@ -280,9 +280,11 @@ def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) ->
     payload = fs.download_resource(pending["file_message_id"], pending["file_key"], "image")
     if not payload:
         raise RuntimeError("飞书返回了空图片")
-    if payload.startswith(b"\\xff\\xd8\\xff"):
+    if len(payload) > 20 * 1024 * 1024:
+        raise RuntimeError("板书图片超过 20 MiB 上限")
+    if payload.startswith(b"\xff\xd8\xff"):
         ext = ".jpg"
-    elif payload.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+    elif payload.startswith(b"\x89PNG\r\n\x1a\n"):
         ext = ".png"
     elif payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
         ext = ".webp"
@@ -296,18 +298,6 @@ def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) ->
     if target.exists():
         raise FileExistsError(f"板书文件已存在：{target.name}")
     target.write_bytes(payload)
-    lecture_dir = board_dir.parent
-    meta = lecture_dir / "lecture.yaml"
-    if not meta.exists():
-        safe_title = (title or lecture).replace("\\", " ").replace('"', "'").strip()
-        meta.write_text(
-            "schema_version: 1\\n"
-            f"course: {course}\\nlecture: {lecture}\\n"
-            f'title: "{safe_title}"\\n'
-            "source:\\n  type: recording\\n  files: [audio.m4a]\\n"
-            "board:\\n  photos: board/\\n  caption_model: auto\\n",
-            encoding="utf-8",
-        )
     return str(target.relative_to(inbox_root))
 
 

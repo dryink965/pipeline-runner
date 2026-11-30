@@ -500,9 +500,8 @@ def main() -> int:
             if ext == ".pdf" and Path(file_name).stem.lower().startswith(("课程_", "course_")):
                 try:
                     if not file_key:
-                log("course PDF message without file_key; skipped")
-                continue
-            payload = fs.download_resource(message_id, file_key, "file")
+                        raise RuntimeError("飞书文件消息缺少 file_key")
+                    payload = fs.download_resource(message_id, file_key, "file")
                     if not payload.startswith(b"%PDF-"):
                         raise RuntimeError("下载内容不是有效 PDF")
                     if len(payload) > 100 * 1024 * 1024:

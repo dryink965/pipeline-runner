@@ -482,7 +482,8 @@ def parse_course_semester(text: str) -> tuple[str, str] | None:
     course, semester = (part.strip() for part in parts)
     if not course or not semester:
         return None
-    if any(token in course + semester for token in ("/", "\\\\", "\\n", "\\r")):
+    combined = course + semester
+    if "/" in combined or chr(92) in combined or any(ord(char) < 32 for char in combined):
         return None
     if course in {".", ".."} or semester in {".", ".."}:
         return None
@@ -557,7 +558,7 @@ def archive_course_book(
         associations.append(association)
     manifest["updated_at"] = now_iso()
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
 
     semester_dir = inbox_root / "courses" / course_slug / semester_slug
     catalogue_path = semester_dir / "manifest.json"
@@ -585,7 +586,7 @@ def archive_course_book(
             "original_sha256": digest,
         })
     catalogue["updated_at"] = now_iso()
-    catalogue_path.write_text(json.dumps(catalogue, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+    catalogue_path.write_text(json.dumps(catalogue, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
     return {"book_id": book_id, "title": title, "size_bytes": len(payload), "sha256": digest}
 
 

@@ -49,8 +49,8 @@ RUNNER_REPO = "dryink965/pipeline-runner"
 WORKFLOW = "course-notes-bilibili.yml"
 
 AUTO_PATTERN = re.compile(r"^[#＃]$")
-MEDIA_EXTS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus",
-              ".mp4", ".mov", ".mkv", ".webm"}
+AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus"}
+MEDIA_EXTS = AUDIO_EXTS | {".mp4", ".mov", ".mkv", ".webm"}
 
 DEFAULT_STATE = {
     "chat_id": CHAT_ID_DEFAULT,
@@ -294,17 +294,44 @@ def effective_names(pending: dict) -> tuple[str, str]:
     return course, lecture
 
 
+def resolve_existing_lecture_dir(inbox_root: Path, course: str, lecture: str) -> Path:
+    """Resolve an exact lecture directory or a unique numbered-lecture prefix."""
+    course_dir = inbox_root / "inbox" / course
+    exact = course_dir / lecture
+    if exact.is_dir():
+        return exact
+    if not course_dir.is_dir():
+        return exact
+    prefixes = tuple(lecture + separator for separator in ("_", "-", " "))
+    candidates = [
+        path for path in course_dir.iterdir()
+        if path.is_dir() and path.name.startswith(prefixes)
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        raise FileNotFoundError(
+            f"讲次“{lecture}”匹配到多个目录，请回复完整讲次名以明确归属："
+            + "、".join(path.name for path in sorted(candidates))
+        )
+    return exact
+
+
 def save_board_image(fs: Feishu, pending: dict, title: str, inbox_root: Path) -> str:
     course = sanitize_slug(pending.get("course", ""))
     lecture = sanitize_slug(pending.get("lecture", ""))
     if not course or not lecture:
         raise ValueError("课程名和讲次名不能为空；板书图片必须明确归属")
-    lecture_dir = inbox_root / "inbox" / course / lecture
+    lecture_dir = resolve_existing_lecture_dir(inbox_root, course, lecture)
     meta = lecture_dir / "lecture.yaml"
     if not meta.is_file():
         raise FileNotFoundError("该讲次尚无 lecture.yaml；请先上传课程录音和讲次配置，再发送板书图片")
-    if not (lecture_dir / "audio.m4a").is_file():
-        raise FileNotFoundError("该讲次尚无 audio.m4a；请先上传课程录音，再发送板书图片")
+    audio_files = [
+        path for path in lecture_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in AUDIO_EXTS
+    ]
+    if not audio_files:
+        raise FileNotFoundError("该讲次尚无录音文件；请先上传课程录音，再发送板书图片")
     payload = fs.download_resource(pending["file_message_id"], pending["file_key"], "image")
     if not payload:
         raise RuntimeError("飞书返回了空图片")

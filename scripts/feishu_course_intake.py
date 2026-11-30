@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Feishu course lane: Bilibili links and recordings -> course-notes pipeline.
+
+Runs every heartbeat round (feishu-inbox.yml) alongside the translation lane,
+in the same p2p chat. This lane claims:
+  - text messages containing Bilibili links (www.bilibili.com / b23.tv)
+  - audio/video file messages (mp3/m4a/aac/wav/flac/ogg/opus/mp4/mov/mkv/webm)
+
+Interaction protocol (user-facing, two questions then it runs):
+  user:  <bilibili link>  or  <audio/video file>
+  bot :  ✅ 已收到… 请回复【课程名 讲次名】（空格隔开；哪部分不确定就用 # 代替）
+  user:  微分几何 第02讲            (or "#", or "微分几何 #")
+  bot :  已记录… 请回复本讲标题；不确定就回复 # 自动取名。
+  user:  第二讲：空间曲线的曲率      (or "#")
+  bot :  🚀 开跑… 完成或失败都会在这里回复。
+
+State lives in the PRIVATE course-notes-inbox repo:
+  incoming/feishu_course_state.json   (Contents API, commit message [skip ci])
+Dispatch target: dryink965/pipeline-runner course-notes-bilibili.yml.
+
+Privacy: no lecture content and no titles are printed to the (public) runner
+logs; only state transitions. Everything the user sees happens in Feishu.
+"""
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+CHAT_ID_DEFAULT = "oc_82814d9b030f1ccc0120bae43fa5faa3"
+STATE_REPO = "dryink965/course-notes-inbox"
+STATE_PATH = "incoming/feishu_course_state.json"
+RUNNER_REPO = "dryink965/pipeline-runner"
+WORKFLOW = "course-notes-bilibili.yml"
+
+AUTO_PATTERN = re.compile(r"^[#＃]$")
+MEDIA_EXTS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus",
+              ".mp4", ".mov", ".mkv", ".webm"}
+
+DEFAULT_STATE = {
+    "chat_id": CHAT_ID_DEFAULT,
+    "last_create_time": None,
+    "pending": None,
+}
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def github_api(method: str, path: str, token: str, payload=None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        f"https://api.github.com{path}",
+        method=method,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "feishu-course-lane",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as res:
+            body = res.read().decode("utf-8")
+            return res.status, (json.loads(body) if body else {})
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")[:300]
+
+
+def load_state(token: str) -> tuple[dict, str | None]:
+    status, resp = github_api(
+        "GET", f"/repos/{STATE_REPO}/contents/{STATE_PATH}?ref=main", token
+    )
+    if status == 404:
+        return json.loads(json.dumps(DEFAULT_STATE)), None
+    if status != 200:
+        raise RuntimeError(f"cannot read lane state: HTTP {status} {str(resp)[:120]}")
+    content = base64.b64decode(resp["content"]).decode("utf-8")
+    return json.loads(content), resp.get("sha")
+
+
+def save_state(token: str, state: dict, sha: str | None) -> None:
+    body = {
+        "message": "ci: course feishu lane state [skip ci]",
+        "content": base64.b64encode(
+            json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")
+        ).decode("utf-8"),
+        "branch": "main",
+    }
+    if sha:
+        body["sha"] = sha
+    status, resp = github_api(
+        "PUT", f"/repos/{STATE_REPO}/contents/{STATE_PATH}", token, body
+    )
+    if status == 409:
+        # Someone else wrote the file meanwhile; refresh and retry once.
+        _, fresh = github_api("GET", f"/repos/{STATE_REPO}/contents/{STATE_PATH}?ref=main", token)
+        if isinstance(fresh, dict) and fresh.get("sha"):
+            body["sha"] = fresh["sha"]
+            status, resp = github_api(
+                "PUT", f"/repos/{STATE_REPO}/contents/{STATE_PATH}", token, body
+            )
+    if status not in (200, 201):
+        raise RuntimeError(f"cannot save lane state: HTTP {status} {str(resp)[:120]}")
+
+
+class Feishu:
+    def __init__(self, app_id: str, app_secret: str):
+        self.app_id = app_id
+        self.app_secret = app_secret
+        self.token = ""
+
+    def _request(self, path: str, *, method: str = "GET", body=None, raw: bool = False, params: str = ""):
+        url = f"https://open.feishu.cn/open-apis{path}" + (f"?{params}" if params else "")
+        headers = {"Authorization": f"Bearer {self.token}"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        with urllib.request.urlopen(req, timeout=120) as res:
+            payload = res.read()
+        if raw:
+            return payload
+        return json.loads(payload.decode("utf-8"))
+
+    def auth(self) -> None:
+        req = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            data=json.dumps({"app_id": self.app_id, "app_secret": self.app_secret}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        if data.get("code") != 0:
+            raise RuntimeError(f"feishu auth failed: {data.get('code')} {data.get('msg')}")
+        self.token = data["tenant_access_token"]
+
+    def list_messages(self, chat_id: str, start_time_ms: str | None) -> list[dict]:
+        params = [
+            "container_id_type=chat",
+            f"container_id={chat_id}",
+            "sort_type=ByCreateTimeAsc",
+            "page_size=50",
+        ]
+        if start_time_ms:
+            # 该接口的 start_time 是秒级时间戳；消息 create_time 是毫秒。
+            params.append(f"start_time={int(start_time_ms) // 1000}")
+        out: list[dict] = []
+        page_token = ""
+        while True:
+            p = "&".join(params + ([f"page_token={page_token}"] if page_token else []))
+            data = self._request("/im/v1/messages", params=p)
+            if data.get("code") != 0:
+                raise RuntimeError(f"list messages failed: {data.get('code')} {data.get('msg')}")
+            items = data.get("data", {}).get("items", []) or []
+            out.extend(items)
+            if not data.get("data", {}).get("has_more"):
+                break
+            page_token = data["data"].get("page_token", "")
+            if not page_token:
+                break
+        return out
+
+    def reply(self, message_id: str, text: str) -> None:
+        try:
+            self._request(
+                f"/im/v1/messages/{message_id}/reply",
+                method="POST",
+                body={"msg_type": "text", "content": json.dumps({"text": text}, ensure_ascii=False)},
+            )
+        except Exception as exc:  # reply failure must never break the lane
+            log(f"reply failed: {exc}")
+
+
+def find_bilibili_url(text: str) -> str | None:
+    for candidate in re.findall(r"https?://[^\s\"'<>【】（）()]+", text):
+        host = urlparse(candidate).netloc.lower()
+        if "bilibili.com" in host or "b23.tv" in host:
+            return candidate
+    return None
+
+
+def is_auto(text: str) -> bool:
+    return bool(AUTO_PATTERN.match(text.strip()))
+
+
+def parse_course_lecture(text: str) -> tuple[str, str] | None:
+    """Return (course, lecture); empty part = auto-name. None = unparseable."""
+    tokens = [t for t in re.split(r"\s+", text.strip()) if t]
+    if len(tokens) == 1 and is_auto(tokens[0]):
+        return "", ""
+    if len(tokens) == 2:
+        course, lecture = tokens
+        for value in (course, lecture):
+            if is_auto(value):
+                continue
+            if value in {".", ".."} or "/" in value or "\\" in value:
+                return None
+        return course, lecture
+    return None
+
+
+def sanitize_slug(name: str) -> str:
+    kept = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in name)
+    kept = re.sub(r"-{2,}", "-", kept).strip("-._")
+    return kept
+
+
+def q1_text(kind: str, file_name: str, override: bool) -> str:
+    head = "✅ 已收到新的" if override else "✅ 已收到"
+    what = "B站链接" if kind == "bilibili" else f"录音《{file_name}》"
+    return (
+        f"{head}{what}。\n"
+        "请回复【课程名 讲次名】（用空格隔开，例如：微分几何 第02讲）。\n"
+        "哪一部分不确定，就用 # 代替（只发一个 # 就是全部自动取名）。"
+    )
+
+
+Q1_HINT = (
+    "格式没认出来。请回复【课程名 讲次名】（用空格隔开，两部分都要有；"
+    "不确定的部分用 # 代替）；或只发一个 # 全部自动取名。"
+)
+
+Q2_TEXT = (
+    "已记录：课程《{course}》讲次《{lecture}》。\n"
+    "请回复本讲的标题；不确定就回复 # 自动取名。"
+)
+
+RUN_TEXT = (
+    "🚀 开跑：课程《{course}》讲次《{lecture}》标题《{title}》。\n"
+    "预计几十分钟（长的录音更久）；完成或失败我都会在这里回复你。"
+)
+
+DISPATCH_FAIL_TEXT = "⚠️ 开跑失败（系统原因），请稍后再发一次链接或录音。"
+
+
+def effective_names(pending: dict) -> tuple[str, str]:
+    default_course = "bilibili-import" if pending["kind"] == "bilibili" else "飞书录音"
+    course = pending.get("course") or default_course
+    lecture = pending.get("lecture") or "（自动）"
+    return course, lecture
+
+
+def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
+    inputs: dict = {"course_name": "", "lecture_title": title}
+    if pending["kind"] == "bilibili":
+        inputs["bilibili_url"] = pending["bilibili_url"]
+    else:
+        inputs["feishu_message_id"] = pending["file_message_id"]
+        inputs["feishu_file_key"] = pending["file_key"]
+        inputs["feishu_file_name"] = pending["file_name"]
+    inputs["course"] = pending.get("course", "")
+    inputs["lecture"] = pending.get("lecture", "")
+    status, resp = github_api(
+        "POST",
+        f"/repos/{RUNNER_REPO}/actions/workflows/{WORKFLOW}/dispatches",
+        token,
+        {"ref": "main", "inputs": inputs},
+    )
+    if status != 204:
+        return False, f"HTTP {status} {str(resp)[:120]}"
+    return True, ""
+
+
+def main() -> int:
+    app_id = os.environ.get("FEISHU_APP_ID", "")
+    app_secret = os.environ.get("FEISHU_APP_SECRET", "")
+    inbox_token = os.environ.get("INBOX_TOKEN", "")
+    runner_token = os.environ.get("RUNNER_PAT", "")
+    dry_run = os.environ.get("COURSE_DRY_RUN", "") == "1"
+    if not app_id or not app_secret:
+        log("FEISHU_APP_ID / FEISHU_APP_SECRET missing")
+        return 2
+    if not inbox_token:
+        log("INBOX_TOKEN missing (course-notes-inbox contents RW)")
+        return 2
+
+    state, state_sha = load_state(inbox_token)
+    chat_id = state.get("chat_id") or CHAT_ID_DEFAULT
+
+    fs = Feishu(app_id, app_secret)
+    fs.auth()
+
+    messages = fs.list_messages(chat_id, state.get("last_create_time"))
+    user_messages = [
+        m for m in messages
+        if (m.get("sender") or {}).get("sender_type") == "user"
+    ]
+    log(f"history fetched: {len(messages)} messages, {len(user_messages)} from user")
+
+    if state.get("last_create_time") is None:
+        # Bootstrap: never interrogate the user about old history.
+        newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
+        state["last_create_time"] = str(newest)
+        log("bootstrap: starting from the latest message; history skipped")
+        if not dry_run:
+            save_state(inbox_token, state, state_sha)
+        return 0
+
+    pending = state.get("pending")
+    state_changed = False
+
+    for msg in user_messages:
+        message_id = msg.get("message_id", "")
+        msg_type = msg.get("msg_type", "")
+        try:
+            content = json.loads(msg.get("body", {}).get("content", "{}"))
+        except ValueError:
+            content = {}
+
+        if msg_type == "text":
+            text = str(content.get("text", "") or "")
+            url = find_bilibili_url(text)
+            if url:
+                override = bool(pending)
+                pending = {
+                    "stage": "q1",
+                    "kind": "bilibili",
+                    "bilibili_url": url,
+                    "source_message_id": message_id,
+                    "asked_at": now_iso(),
+                }
+                state_changed = True
+                log("input: bilibili link" + (" (override)" if override else ""))
+                if not dry_run:
+                    fs.reply(message_id, q1_text("bilibili", "", override))
+                continue
+            if pending and pending.get("stage") == "q1":
+                parsed = parse_course_lecture(text)
+                if parsed is None:
+                    log("q1 answer: unparseable; hint sent")
+                    if not dry_run:
+                        fs.reply(message_id, Q1_HINT)
+                    continue
+                pending["course"], pending["lecture"] = parsed
+                pending["stage"] = "q2"
+                state_changed = True
+                course, lecture = effective_names(pending)
+                log("q1 ok: course/lecture recorded (auto parts allowed)")
+                if not dry_run:
+                    fs.reply(
+                        message_id,
+                        Q2_TEXT.format(
+                            course=course if pending.get("course") else "自动",
+                            lecture=lecture if pending.get("lecture") else "自动",
+                        ),
+                    )
+                continue
+            if pending and pending.get("stage") == "q2":
+                title = "" if is_auto(text) else text.strip()
+                pending["title"] = title
+                course, lecture = effective_names(pending)
+                log(f"q2 answered: title auto={not title}")
+                if dry_run:
+                    log("dry-run: dispatch skipped")
+                    pending = None
+                    state_changed = True
+                    continue
+                ok, detail = dispatch(runner_token, pending, title)
+                if ok:
+                    log("dispatched course-notes workflow")
+                    fs.reply(
+                        message_id,
+                        RUN_TEXT.format(
+                            course=course,
+                            lecture=lecture,
+                            title=title or "（自动取名）",
+                        ),
+                    )
+                else:
+                    log(f"dispatch FAILED: {detail}")
+                    fs.reply(message_id, DISPATCH_FAIL_TEXT)
+                pending = None
+                state_changed = True
+                continue
+            # stray text with nothing pending: stay silent
+            continue
+
+        if msg_type == "file":
+            file_name = str(content.get("file_name", "") or "")
+            file_key = str(content.get("file_key", "") or "")
+            ext = Path(file_name).suffix.lower()
+            if ext not in MEDIA_EXTS:
+                continue  # PDF -> translation lane; other types -> ignored
+            override = bool(pending)
+            pending = {
+                "stage": "q1",
+                "kind": "recording",
+                "file_message_id": message_id,
+                "file_key": file_key,
+                "file_name": file_name,
+                "source_message_id": message_id,
+                "asked_at": now_iso(),
+            }
+            state_changed = True
+            log("input: recording file" + (" (override)" if override else ""))
+            if not dry_run:
+                fs.reply(message_id, q1_text("recording", file_name, override))
+            continue
+
+        # audio(voice)/image/post/...: not claimed by this lane
+        continue
+
+    newest = max((int(m.get("create_time", "0")) for m in messages), default=0)
+    if newest:
+        state["last_create_time"] = str(newest)
+    state["pending"] = pending
+    state["updated_at"] = now_iso()
+    if state_changed or newest:
+        log("state " + ("changed" if state_changed else "watermark advanced"))
+        if not dry_run:
+            save_state(inbox_token, state, state_sha)
+    else:
+        log("state unchanged")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

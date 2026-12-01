@@ -337,9 +337,9 @@ jobs:
               }
 
 
-          # --- playurl: SESSDATA (login, prefer qn=80) -> anonymous try_look fallback ---
-          def playurl_get(qn, try_look, combos):
-              params = {"bvid": bvid, "cid": str(cid), "fnval": "4048", "qn": str(qn), **dm_params()}
+          # --- playurl: 登录档 1080P -> 登录档 720P -> 匿名逐级降档 -> durl 整片 ---
+          def playurl_get(qn, try_look, combos, fnval="4048"):
+              params = {"bvid": bvid, "cid": str(cid), "fnval": str(fnval), "qn": str(qn), **dm_params()}
               if try_look:
                   params["try_look"] = "1"
               params["wts"] = str(round(time.time()))
@@ -350,13 +350,49 @@ jobs:
                             f"https://api.bilibili.com/x/player/wbi/playurl?{query}&w_rid={w_rid}",
                             combos, fatal=False, quiet=True)
 
-          play = playurl_get(80, False, [H_UA_SESS]) if sessdata else None
-          tier = "login" if play is not None else "anonymous"
+
+          def usable(payload):
+              """playurl 可用 = 有 dash 音轨/视频流，或有 durl 整片。"""
+              data = (payload or {}).get("data") or {}
+              dash_ = data.get("dash") or {}
+              return bool(dash_.get("audio") or dash_.get("video") or data.get("durl"))
+
+
+          # 清晰度阶梯。核心约定：**没有 SESSDATA 也要能下到低清晰度视频**。
+          # 分镜帧只要求能看清板书，480P/360P 完全够用；而"没有视频"是净损失
+          # （frames 阶段直接没有画面可抽）。所以宁可降档，不要空手而归。
+          play = None
+          tier = "anonymous"
+          wanted_qn = 0
+          tried = []
+          if sessdata:
+              for qn in (80, 64):
+                  cand = playurl_get(qn, False, [H_UA_SESS])
+                  if usable(cand):
+                      play, tier, wanted_qn = cand, "login", qn
+                      print(f"NOTE playurl accepted login qn={qn}")
+                      break
+                  tried.append(f"login qn={qn}")
           if play is None:
-              play = playurl_get(0, True, [H_UA_R, H_UA_B, H_UA])
+              if sessdata:
+                  print("::warning::SESSDATA 存在但登录档 playurl 全部不可用，降级为匿名低清晰度")
+              for qn in (64, 32, 16):
+                  cand = playurl_get(qn, True, [H_UA_R, H_UA_B, H_UA])
+                  if usable(cand):
+                      play, tier, wanted_qn = cand, "anonymous", qn
+                      print(f"NOTE playurl accepted anonymous qn={qn}（当前没有可用登录凭据）")
+                      break
+                  tried.append(f"anonymous qn={qn}")
           if play is None:
-              raise SystemExit("ERR playurl: login and anonymous attempts failed")
+              # fnval=16 = mp4 整片（durl）：老视频/风控降级时 dash 可能整块缺席。
+              cand = playurl_get(16, True, [H_UA_R, H_UA_B, H_UA], fnval="16")
+              if usable(cand):
+                  play, tier, wanted_qn = cand, "anonymous", 16
+                  print("NOTE playurl accepted anonymous fnval=16（durl 整片兜底）")
+          if play is None:
+              raise SystemExit("ERR playurl: " + " / ".join(tried) + " 全部失败")
           dash = ((play.get("data") or {}).get("dash") or {})
+          durl = ((play.get("data") or {}).get("durl") or [])
 
           def select_video(video_streams, duration_sec, login):
               """Pick a dash video stream within the ~2.5 GB size budget.
@@ -415,10 +451,80 @@ jobs:
                           "upos-sz-mirror08c.bilivideo.com"]
 
           # --- video: best-effort; a video failure must never block audio ---
+          durl_file = {"path": None}
+
+
+          def download_durl(name="bili-durl.mp4"):
+              """下载 durl 整片（mp4/flv）；没有 durl 或全部失败时返回 None。
+
+              dash 缺席时（匿名降级、老视频、风控）这是唯一还能拿到画面的路径。
+              """
+              if not durl:
+                  return None
+              out = os.path.join(os.environ.get("RUNNER_TEMP", "."), name)
+              total = 0
+              with open(out, "wb") as fh:
+                  for part in durl:
+                      cands = [part.get("url")] + list(part.get("backup_url") or [])
+                      got = 0
+                      for cand in cands:
+                          if not cand:
+                              continue
+                          try:
+                              req = urllib.request.Request(cand, headers={
+                                  "User-Agent": UA, "Referer": "https://www.bilibili.com/",
+                                  "Cookie": f"buvid3={b3}"})
+                              with urllib.request.urlopen(req, timeout=1800) as resp:
+                                  while True:
+                                      chunk = resp.read(1 << 20)
+                                      if not chunk:
+                                          break
+                                      fh.write(chunk)
+                                      got += len(chunk)
+                              break
+                          except Exception as exc:
+                              print(f"NOTE durl part failed ({type(exc).__name__}: {str(exc)[:60]})")
+                              got = 0
+                      if got <= 0:
+                          return None
+                      total += got
+              if total < 1 << 20:
+                  return None
+              return out
+
+
+          def publish_video(path, qn, tier_, source):
+              """ffprobe 验一遍再写进 GITHUB_ENV；验不过就当没有视频。"""
+              try:
+                  probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                          "-of", "csv=p=0", path],
+                                         capture_output=True, text=True, timeout=120)
+                  if probe.returncode != 0 or not probe.stdout.strip():
+                      print("WARN video unavailable: ffprobe failed")
+                      return False
+              except Exception:
+                  print("WARN video unavailable: ffprobe failed")
+                  return False
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+                  fh.write(f"BILI_VIDEO_FILE={path}\n")
+                  fh.write(f"BILI_VIDEO_QN={qn}\n")
+                  fh.write(f"BILI_VIDEO_TIER={tier_}\n")
+                  fh.write(f"BILI_VIDEO_SOURCE={source}\n")
+              print(f"OK video qn={qn} tier={tier_} source={source} bytes={os.path.getsize(path)}")
+              return True
+
+
           def download_video():
               sel = select_video(dash.get("video"), pg.get("duration"), tier == "login")
               if sel is None:
-                  print("WARN video unavailable: playurl returned no usable dash video")
+                  # dash 里没有视频流：退到 durl 整片，宁可低清晰度也要有画面。
+                  print(f"NOTE no dash video (tier={tier} qn={wanted_qn}); trying durl fallback")
+                  out = download_durl()
+                  if out is None:
+                      print("WARN video unavailable: no dash video and no durl fallback")
+                      return
+                  durl_file["path"] = out
+                  publish_video(out, wanted_qn, tier, "durl")
                   return
               if sel.get("need_requery"):
                   play64 = playurl_get(64, False, [H_UA_SESS]) if sessdata else None
@@ -466,21 +572,7 @@ jobs:
                       pass
                   print("WARN video unavailable: stream download failed")
                   return
-              try:
-                  probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                          "-of", "csv=p=0", video_path],
-                                         capture_output=True, text=True, timeout=120)
-                  if probe.returncode != 0 or not probe.stdout.strip():
-                      print("WARN video unavailable: ffprobe failed")
-                      return
-              except Exception:
-                  print("WARN video unavailable: ffprobe failed")
-                  return
-              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-                  fh.write(f"BILI_VIDEO_FILE={video_path}\n")
-                  fh.write(f"BILI_VIDEO_QN={sel['qn']}\n")
-                  fh.write(f"BILI_VIDEO_TIER={sel['tier']}\n")
-              print(f"OK video qn={sel['qn']} tier={sel['tier']} bytes={video_bytes}")
+              publish_video(video_path, sel["qn"], sel["tier"], "dash")
 
           try:
               download_video()
@@ -488,6 +580,24 @@ jobs:
               print(f"WARN video unavailable ({type(exc).__name__}: {exc}); continuing with audio only")
 
           audios = dash.get("audio") or []
+          if not audios and durl:
+              # 整片兜底（fnval=16）：音轨直接从 mp4/flv 里抽，仍叫 source.m4s
+              # 以保持下游（wav 转换、时长探测）不用改。
+              src = durl_file["path"] or download_durl("bili-durl-audio.mp4")
+              if src:
+                  audio_out = dest / "source.m4s"
+                  try:
+                      subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                                      "-i", src, "-vn", "-c:a", "aac", "-b:a", "128k",
+                                      str(audio_out)], check=True, timeout=1800)
+                  except Exception as exc:
+                      raise SystemExit(f"ERR durl audio extraction failed: {type(exc).__name__}: {exc}")
+                  if audio_out.is_file() and audio_out.stat().st_size >= 1 << 16:
+                      with open(title_file, "w", encoding="utf-8") as fh:
+                          fh.write(part_title + "\n")
+                      print(f"OK audio via durl fallback qn={wanted_qn} tier={tier} bytes={audio_out.stat().st_size}")
+                      sys.exit(0)
+                  raise SystemExit("ERR durl audio extraction produced an empty track")
           if not audios:
               raise SystemExit("ERR playurl returned no dash audio")
           low_streams = sorted(audios, key=lambda a: a["id"])

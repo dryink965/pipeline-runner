@@ -1,6 +1,10 @@
 name: Course media intake and Stage-0 handoff
 
-# Course source intake and Stage-0 transcription only. The private agent repository\n# owns the single canonical lecture-generation workflow, model configuration,\n# PDF validation and website publication; Stage 0 dispatches it after ASR completes.\n#\n# Privacy discipline:
+# Course source intake and Stage-0 transcription only. The private agent repository
+# owns the single canonical lecture-generation workflow, model configuration,
+# PDF validation and website publication; Stage 0 dispatches it after ASR completes.
+#
+# Privacy discipline:
 #   - All verbose step output goes to $RUNNER_TEMP files; only error summary
 #     lines are echoed into these (public) logs. No lecture content is logged.
 #   - Raw audio, transcripts and lecture outputs live ONLY in the private
@@ -452,6 +456,7 @@ jobs:
         env:
           BILIBILI_URL: ${{ inputs.bilibili_url }}
           INPUT_LECTURE_TITLE: ${{ inputs.lecture_title }}
+          INPUT_COURSE_NAME: ${{ inputs.course_name }}
         run: |
           python3 - <<'PY'
           import datetime, os
@@ -474,7 +479,10 @@ jobs:
               "title": os.environ.get("INPUT_LECTURE_TITLE", "").strip() or os.environ.get("VIDEO_TITLE") or os.environ["LECTURE"],
               "date": datetime.date.today().isoformat(),
               "source": source,
-              "site": {"source_type": site_type},
+              "site": {
+                  "source_type": site_type,
+                  "course_name": os.environ.get("INPUT_COURSE_NAME", "").strip() or os.environ["COURSE"],
+              },
               "asr": {"provider": "auto", "language": "zh"},
               "parts": {"target_minutes": 40, "max_mib": 25, "kbps": 64, "encode": "always"},
           }

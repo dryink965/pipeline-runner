@@ -28,6 +28,13 @@ class CourseTextbookParserTests(unittest.TestCase):
             self.assertTrue(module.reserve_daily_pages(root, "book-a", 1500)[0])
             self.assertFalse(module.reserve_daily_pages(root, "book-b", 600)[0])
 
+    def test_ignore_embedded_pdfs_to_avoid_duplicate_storage(self):
+        ignored = module.ignore_embedded_pdfs(
+            "/tmp/mineru-output",
+            ["full.md", "layout.json", "origin.pdf", "page.PDF", "images"],
+        )
+        self.assertEqual(ignored, {"origin.pdf", "page.PDF"})
+
     def test_safe_extract_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

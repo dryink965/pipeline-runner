@@ -1,0 +1,93 @@
+name: Textbook Feishu intake (private textbook repository)
+
+# Public runner for the private textbook intake lane.
+# The private repository's scripts and all book data stay in textbook-translation-automation.
+# This workflow only executes them on a public runner; public logs intentionally suppress
+# filenames, message IDs, MinerU output, and any extracted textbook content.
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: textbook-feishu-intake
+  cancel-in-progress: false
+
+jobs:
+  intake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out the private textbook repository
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          path: textbook-repo
+          fetch-depth: 0
+
+      - name: Poll Feishu and process new textbook PDFs
+        working-directory: textbook-repo
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          MINERU_API_TOKEN: ${{ secrets.MINERU_API_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RUNNER_PAT }}
+          GITHUB_REPOSITORY: dryink965/textbook-translation-automation
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/feishu_inbox.py > "${RUNNER_TEMP}/feishu-textbook-intake.log" 2>&1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Textbook Feishu intake failed. Detailed output is suppressed because this workflow runs in a public repository."
+            exit "$status"
+          fi
+          echo "Textbook Feishu intake completed. Private processing details are not printed to this public log."
+
+      - name: Commit parsed results and intake state to the private repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$(git -C textbook-repo status --porcelain --untracked-files=all -- books/ incoming/)" ]; then
+            echo "No private textbook data changed."
+            exit 0
+          fi
+
+          git -C textbook-repo config user.name "textbook-intake[bot]"
+          git -C textbook-repo config user.email "textbook-intake[bot]@users.noreply.github.com"
+          git -C textbook-repo add -A -- books/ incoming/
+          if git -C textbook-repo diff --cached --quiet; then
+            echo "No staged private textbook changes."
+            exit 0
+          fi
+          git -C textbook-repo commit -m "Feishu intake: parse new textbook PDFs" >/dev/null
+
+          for attempt in 1 2 3; do
+            if ! git -C textbook-repo fetch origin book-inbox >/dev/null 2>&1; then
+              echo "Could not refresh the private branch (attempt $attempt/3)."
+              sleep 10
+              continue
+            fi
+            if ! git -C textbook-repo rebase origin/book-inbox >/dev/null 2>&1; then
+              git -C textbook-repo rebase --abort >/dev/null 2>&1 || true
+              echo "Private branch changed concurrently; retrying (attempt $attempt/3)."
+              sleep 10
+              continue
+            fi
+            if git -C textbook-repo push origin HEAD:book-inbox >/dev/null 2>&1; then
+              echo "Parsed results and intake state committed to the private repository."
+              exit 0
+            fi
+            echo "Private push did not complete (attempt $attempt/3); retrying."
+            sleep 10
+          done
+
+          echo "::error::Could not publish intake results to the private repository after 3 attempts."
+          exit 1

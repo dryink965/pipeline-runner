@@ -36,7 +36,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunsplit
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -225,6 +225,206 @@ def find_bilibili_url(text: str) -> str | None:
         if "bilibili.com" in host or "b23.tv" in host:
             return candidate
     return None
+
+
+# --- Multi-part (P) selection ------------------------------------------------
+# Only api.bilibili.com is contacted. No cookie is read or logged; the view API
+# is public. Part titles are shown only in the Feishu reply, never in runner logs.
+BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
+BILIBILI_VIEW_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.bilibili.com/",
+}
+
+
+def parse_bilibili_link(url: str) -> tuple[str | None, int | None]:
+    """Return (bvid, explicit ?p= number) for a Bilibili video link.
+
+    Short links (b23.tv) have no bvid in the path and are left to the legacy
+    flow; a missing bvid never blocks the lane.
+    """
+    try:
+        parsed = urlsplit(str(url or ""))
+    except ValueError:
+        return None, None
+    host = parsed.netloc.lower()
+    if "bilibili.com" not in host and "b23.tv" not in host:
+        return None, None
+    match = re.search(r"(?i)/video/(BV[0-9A-Za-z]{10})", parsed.path)
+    if not match:
+        match = re.search(r"(?i)\b(BV[0-9A-Za-z]{10})\b", parsed.path)
+    bvid = match.group(1) if match else None
+    explicit_page = None
+    if bvid:
+        raw = parse_qs(parsed.query).get("p", [""])[0]
+        if str(raw).isdigit() and int(raw) > 0:
+            explicit_page = int(raw)
+    return bvid, explicit_page
+
+
+def _format_duration(seconds: int) -> str:
+    total = max(0, int(seconds or 0))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def fetch_bilibili_pages(bvid: str, timeout: int = 10) -> list[dict]:
+    """Read the view API page list. Never raises: intake must stay available."""
+    if not bvid:
+        return []
+    req = urllib.request.Request(
+        BILIBILI_VIEW_API.format(bvid=bvid), headers=BILIBILI_VIEW_HEADERS
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        if data.get("code") != 0:
+            return []
+        raw_pages = (data.get("data") or {}).get("pages") or []
+        if not isinstance(raw_pages, list):
+            return []
+        pages = []
+        for item in raw_pages:
+            if not isinstance(item, dict):
+                continue
+            try:
+                number = int(item.get("page"))
+            except (TypeError, ValueError):
+                continue
+            if number <= 0:
+                continue
+            pages.append({
+                "page": number,
+                "part": str(item.get("part") or "").strip() or f"P{number}",
+                "duration": int(item.get("duration") or 0),
+            })
+        return pages
+    except Exception:
+        return []
+
+
+def needs_part_selection(explicit_page: int | None, pages: list[dict] | None) -> bool:
+    """Ask only for links without ?p= that the view API reports as multi-part."""
+    return explicit_page is None and len(pages or []) > 1
+
+
+def make_bilibili_pending(
+    url: str,
+    message_id: str,
+    pages: list[dict] | None = None,
+    explicit_page: int | None = None,
+) -> dict:
+    """Build a fresh pending: a new link always overrides any earlier pending."""
+    pending = {
+        "stage": "q1",
+        "kind": "bilibili",
+        "bilibili_url": url,
+        "source_message_id": message_id,
+        "asked_at": now_iso(),
+    }
+    if needs_part_selection(explicit_page, pages):
+        pending["stage"] = "parts"
+        pending["parts"] = list(pages or [])
+    return pending
+
+
+PARTS_Q_TEXT = (
+    "检测到这个视频有多个分P。请回复要导入的分P：\n"
+    "支持 1,3-5（逗号和区间）、全部、或单个数字（如 2）。\n"
+    "讲次名将自动取每个分P的标题。"
+)
+
+
+def parts_question_text(pages: list[dict]) -> str:
+    """List every part (number, title, duration) for the user to choose from."""
+    lines = [PARTS_Q_TEXT, ""]
+    for item in pages:
+        lines.append(
+            f"P{item['page']} {item['part']}（{_format_duration(item.get('duration', 0))}）"
+        )
+    lines.extend(["", "请回复：1,3-5 / 全部 / 2"])
+    return "\n".join(lines)
+
+
+def parse_part_selection(text: str, pages: list[dict]) -> list[dict] | None:
+    """Parse '1,3-5', '全部' or '2' into page dicts; None means retry."""
+    value = str(text or "").strip()
+    if not value:
+        return None
+    available: dict[int, dict] = {}
+    for item in pages or []:
+        try:
+            number = int(item["page"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        available[number] = item
+    if not available:
+        return None
+    if value in {"全部", "所有", "全", "all", "ALL"}:
+        return [available[number] for number in sorted(available)]
+    selected: set[int] = set()
+    for token in re.split(r"[,，、\s]+", value):
+        token = token.strip()
+        if not token:
+            continue
+        span = re.fullmatch(r"(\d+)\s*[-~～—–]\s*(\d+)", token)
+        if span:
+            start, end = int(span.group(1)), int(span.group(2))
+            if start > end or end - start > 100:
+                return None
+            selected.update(
+                number for number in range(start, end + 1) if number in available
+            )
+            continue
+        if not token.isdigit():
+            return None
+        number = int(token)
+        if number in available:
+            selected.add(number)
+    if not selected:
+        return None
+    return [available[number] for number in sorted(selected)]
+
+
+def with_page_param(url: str, page: int) -> str:
+    """Return the link with ?p=page set, preserving other query parameters."""
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return url
+    query = parse_qs(parts.query, keep_blank_values=True)
+    query["p"] = [str(int(page))]
+    return urlunsplit((
+        parts.scheme, parts.netloc, parts.path,
+        urlencode(query, doseq=True), parts.fragment,
+    ))
+
+
+PARTS_MULTI_Q1_TEXT = (
+    "已选择 {count} 个分P。\n"
+    "请回复课程名（讲次名用 # 代替即可；各P的讲次名会自动取对应分P标题）。"
+)
+
+
+def dispatch_selected_parts(token: str, pending: dict, pages: list[dict]) -> tuple[int, int]:
+    """Dispatch one workflow per part; lecture names come from each part title."""
+    succeeded = 0
+    failed = 0
+    base_url = pending["bilibili_url"]
+    for page in pages:
+        part_pending = dict(pending)
+        part_pending["bilibili_url"] = with_page_param(base_url, page["page"])
+        part_pending["lecture"] = page["part"]
+        ok, _ = dispatch(token, part_pending, "")
+        if ok:
+            succeeded += 1
+        else:
+            failed += 1
+    return succeeded, failed
 
 
 def is_auto(text: str) -> bool:
@@ -832,17 +1032,48 @@ def main() -> int:
             url = find_bilibili_url(text)
             if url:
                 override = bool(pending)
-                pending = {
-                    "stage": "q1",
-                    "kind": "bilibili",
-                    "bilibili_url": url,
-                    "source_message_id": message_id,
-                    "asked_at": now_iso(),
-                }
+                # A new link always replaces the current pending, exactly like
+                # the legacy flow. Query the view API only for a plain link so
+                # an explicit ?p=N keeps the unchanged legacy behaviour.
+                bvid, explicit_page = parse_bilibili_link(url)
+                pages = fetch_bilibili_pages(bvid) if (bvid and explicit_page is None) else []
+                pending = make_bilibili_pending(url, message_id, pages, explicit_page)
                 state_changed = True
                 log("input: bilibili link" + (" (override)" if override else ""))
+                if pending["stage"] == "parts":
+                    log("parts question sent")
                 if not dry_run:
-                    fs.reply(message_id, q1_text("bilibili", "", override))
+                    if pending["stage"] == "parts":
+                        fs.reply(message_id, parts_question_text(pages))
+                    else:
+                        fs.reply(message_id, q1_text("bilibili", "", override))
+                continue
+            if pending and pending.get("stage") == "parts":
+                selected = parse_part_selection(text, pending.get("parts") or [])
+                if selected is None:
+                    log("parts answer: unparseable; hint sent")
+                    if not dry_run:
+                        fs.reply(message_id, PARTS_Q_TEXT)
+                    continue
+                base_url = pending["bilibili_url"]
+                pending.pop("parts", None)
+                state_changed = True
+                if len(selected) == 1:
+                    # Exactly one P: continue the unchanged q1 -> q2 flow with
+                    # the chosen page pinned into the URL.
+                    pending["bilibili_url"] = with_page_param(base_url, selected[0]["page"])
+                    pending["stage"] = "q1"
+                    log("parts answered: single P; q1/q2 continues")
+                    if not dry_run:
+                        fs.reply(message_id, q1_text("bilibili", "", False))
+                    continue
+                # Multiple P: one shared course answer; lecture names come from
+                # each part title. There is deliberately no Q2 title question.
+                pending["selected_pages"] = selected
+                pending["stage"] = "q1"
+                log(f"parts answered: {len(selected)} P selected")
+                if not dry_run:
+                    fs.reply(message_id, PARTS_MULTI_Q1_TEXT.format(count=len(selected)))
                 continue
             if pending and pending.get("stage") == "q1":
                 parsed = parse_course_lecture(text)
@@ -856,9 +1087,25 @@ def main() -> int:
                         fs.reply(message_id, "板书图片必须填写课程名和讲次名，请按【课程名 讲次名】回复。")
                     continue
                 pending["course"], pending["lecture"] = parsed
-                pending["stage"] = "q1" if pending.get("kind") == "board_image" else "q2"
                 state_changed = True
                 course, lecture = effective_names(pending)
+                if pending.get("kind") == "bilibili" and len(pending.get("selected_pages") or []) > 1:
+                    # Multi-part import: lecture names are taken from each part
+                    # title; there is deliberately no Q2 title question.
+                    pages = pending["selected_pages"]
+                    if dry_run:
+                        log(f"dry-run: multi-part dispatch skipped ({len(pages)} P)")
+                    else:
+                        succeeded, failed = dispatch_selected_parts(runner_token, pending, pages)
+                        log(f"multi-part dispatch: {succeeded} ok, {failed} failed")
+                        fs.reply(
+                            message_id,
+                            f"✅ 课程《{course}》的 {len(pages)} 个分P已提交"
+                            f"（成功 {succeeded}，失败 {failed}）。",
+                        )
+                    pending = None
+                    continue
+                pending["stage"] = "q1" if pending.get("kind") == "board_image" else "q2"
                 log("q1 ok: course/lecture recorded (auto parts allowed)")
                 if pending.get("kind") == "board_image":
                     inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()

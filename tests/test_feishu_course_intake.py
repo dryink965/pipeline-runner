@@ -170,6 +170,46 @@ class CourseIntakeTests(unittest.TestCase):
         self.assertFalse(module.is_course_reference_pdf("unchanged-name.pdf"))
         self.assertFalse(module.is_course_reference_pdf("course_notes.docx", True))
 
+    def test_recording_dispatch_preserves_course_lecture_and_user_title(self):
+        calls = []
+        original = module.github_api
+
+        def fake_github_api(method, path, token, payload=None):
+            calls.append((method, path, token, payload))
+            return 204, {}
+
+        module.github_api = fake_github_api
+        try:
+            ok, error = module.dispatch(
+                "test-token",
+                {
+                    "kind": "recording",
+                    "course": "optimization-theory",
+                    "lecture": "lecture-11",
+                    "file_message_id": "message-123",
+                    "file_key": "file-key-456",
+                    "file_name": "lecture-recording.m4a",
+                },
+                "稳定性分析",
+            )
+        finally:
+            module.github_api = original
+
+        self.assertTrue(ok)
+        self.assertEqual(error, "")
+        self.assertEqual(len(calls), 1)
+        method, path, token, payload = calls[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(path, "/repos/dryink965/pipeline-runner/actions/workflows/course-notes-bilibili.yml/dispatches")
+        self.assertEqual(token, "test-token")
+        self.assertEqual(payload["ref"], "main")
+        self.assertEqual(payload["inputs"]["course"], "optimization-theory")
+        self.assertEqual(payload["inputs"]["lecture"], "lecture-11")
+        self.assertEqual(payload["inputs"]["lecture_title"], "稳定性分析")
+        self.assertEqual(payload["inputs"]["feishu_message_id"], "message-123")
+        self.assertEqual(payload["inputs"]["feishu_file_key"], "file-key-456")
+        self.assertEqual(payload["inputs"]["feishu_file_name"], "lecture-recording.m4a")
+
     def test_bilibili_url_detection(self):
         self.assertEqual(
             module.find_bilibili_url("课程链接 https://www.bilibili.com/video/BV123"),

@@ -476,7 +476,7 @@ def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
 def parse_course_semester(text: str) -> tuple[str, str] | None:
     """Parse the required '课程名 学期' answer for a course reference book."""
     value = str(text or "").strip()
-    parts = value.split(maxsplit=1)
+    parts = [part.strip() for part in value.split("|", 1)] if "|" in value else value.split(maxsplit=1)
     if len(parts) != 2:
         return None
     course, semester = (part.strip() for part in parts)
@@ -771,11 +771,17 @@ def main() -> int:
             if course_pdf_marker:
                 course_pdf_marker = None
                 state_changed = True
+            if pending and pending.get("kind") == "course_book" and pending.get("stage") == "metadata" and text.strip() in {"取消教材", "取消", "cancel"}:
+                pending = None
+                state_changed = True
+                if not dry_run:
+                    fs.reply(message_id, "已取消本次课程教材登记。原 PDF 未下载、未归档；你可以重新发送教材。")
+                continue
             if pending and pending.get("kind") == "course_book" and pending.get("stage") == "metadata":
                 parsed = parse_course_semester(text)
                 if parsed is None:
                     if not dry_run:
-                        fs.reply(message_id, "格式未识别。请回复【课程名 学期】，例如：微分几何 2026-秋季。一本书只需归档一次，之后每讲引用教材 ID。")
+                        fs.reply(message_id, "格式未识别。请回复【课程名 | 学期】，例如：微分几何 | 2026-秋季。课程名含空格时请使用竖线分隔。回复“取消教材”可取消本次登记。")
                     continue
                 course_name, semester_name = parsed
                 inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
@@ -1034,7 +1040,7 @@ def main() -> int:
                     fs.reply(
                         message_id,
                         f"✅ 已收到课程教材 PDF《{Path(file_name).name}》。\\n"
-                        "请回复【课程名 学期】确认它属于哪个课程学期，例如：微分几何 2026-秋季。\n"
+                        "请回复【课程名 | 学期】确认它属于哪个课程学期，例如：微分几何 | 2026-秋季。课程名含空格时请使用竖线分隔。回复“取消教材”可取消本次登记。\n"
                         "原始 PDF 会保存在课程教材库；同一学期可登记多本教材/参考书，之后每讲只需引用教材 ID。",
                     )
                 continue

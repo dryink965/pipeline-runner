@@ -490,6 +490,13 @@ def parse_course_semester(text: str) -> tuple[str, str] | None:
     return course, semester
 
 
+def write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
+    temporary.replace(path)
+
+
 def archive_course_book(
     fs: Feishu, pending: dict, inbox_root: Path, course: str, semester: str
 ) -> dict:
@@ -518,7 +525,7 @@ def archive_course_book(
             raise RuntimeError(f"教材 ID 冲突，拒绝覆盖原件：{book_id}")
     else:
         original.parent.mkdir(parents=True, exist_ok=True)
-        original.write_bytes(payload)
+        temporary_original = original.with_name("original.pdf.tmp")\n        temporary_original.write_bytes(payload)\n        temporary_original.replace(original)
 
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -586,7 +593,7 @@ def archive_course_book(
             "original_sha256": digest,
         })
     catalogue["updated_at"] = now_iso()
-    catalogue_path.write_text(json.dumps(catalogue, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
+    write_json_atomic(catalogue_path, catalogue)
     return {"book_id": book_id, "title": title, "size_bytes": len(payload), "sha256": digest}
 
 

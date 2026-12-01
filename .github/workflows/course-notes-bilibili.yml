@@ -377,7 +377,11 @@ jobs:
               if sessdata:
                   print("::warning::SESSDATA 存在但登录档 playurl 全部不可用，降级为匿名低清晰度")
               for qn in (64, 32, 16):
-                  cand = playurl_get(qn, True, [H_UA_R, H_UA_B, H_UA])
+                  # 2026-12-01 实测（BV1Wbm4BNEMN p2）：匿名**不需要** try_look 也能拿到
+                  # dash 480P（id=32）+ 3 条音轨，所以前两档不带 try_look——那玩意儿是
+                  # "试看"语义，用在付费/受限视频上会把整片截成预览片段，属于静默降质。
+                  # 只有最后一档才带上，纯粹当"万一"。
+                  cand = playurl_get(qn, qn == 16, [H_UA_R, H_UA_B, H_UA])
                   if usable(cand):
                       play, tier, wanted_qn = cand, "anonymous", qn
                       print(f"NOTE playurl accepted anonymous qn={qn}（当前没有可用登录凭据）")

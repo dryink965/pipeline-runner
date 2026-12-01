@@ -25,6 +25,7 @@ class CourseIntakeTests(unittest.TestCase):
         self.assertEqual(module.parse_course_semester("微分几何 2026-秋季"), ("微分几何", "2026-秋季"))
         self.assertEqual(module.parse_course_semester("  优化理论   2027春  "), ("优化理论", "2027春"))
         self.assertIsNone(module.parse_course_semester("只有课程名"))
+        self.assertEqual(module.parse_course_semester("线性代数 与 解析几何 | 2026 秋季"), ("线性代数 与 解析几何", "2026 秋季"))
         self.assertIsNone(module.parse_course_semester("../escape 2026秋"))
 
     def test_course_book_archive_preserves_original_and_indexes_semester(self):

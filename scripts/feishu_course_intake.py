@@ -794,7 +794,7 @@ def main() -> int:
                         fs.reply(
                             message_id,
                             f"✅ 已归档《{result['title']}》到【{course_name} / {semester_name}】教材库。\n"
-                            f"教材 ID：{result['book_id']}\\n"
+                            f"教材 ID：{result['book_id']}\n"
                             "原始 PDF 已保留；MinerU 本地解析任务将在归档提交后启动。后续讲次可在 lecture.yaml 中引用这个教材 ID。",
                         )
                 except Exception as exc:
@@ -1039,7 +1039,7 @@ def main() -> int:
                 if not dry_run:
                     fs.reply(
                         message_id,
-                        f"✅ 已收到课程教材 PDF《{Path(file_name).name}》。\\n"
+                        f"✅ 已收到课程教材 PDF《{Path(file_name).name}》。\n"
                         "请回复【课程名 | 学期】确认它属于哪个课程学期，例如：微分几何 | 2026-秋季。课程名含空格时请使用竖线分隔。回复“取消教材”可取消本次登记。\n"
                         "原始 PDF 会保存在课程教材库；同一学期可登记多本教材/参考书，之后每讲只需引用教材 ID。",
                     )

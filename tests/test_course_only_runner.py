@@ -44,6 +44,8 @@ class CourseOnlyRunnerWorkflowTests(unittest.TestCase):
         self.assertNotIn("LLM_MODEL: glm-4.7-flash", source)
         self.assertNotIn("xelatex -interaction", source)
         self.assertNotIn("publish_site", source)
+        self.assertIn("INPUT_LECTURE_TITLE: ${{ inputs.lecture_title }}", source)
+        self.assertIn('os.environ.get("INPUT_LECTURE_TITLE", "").strip()', source)
         self.assertIn("course-intake", workflow["jobs"])
 
     def test_course_notes_production_dispatch_contract_remains(self):

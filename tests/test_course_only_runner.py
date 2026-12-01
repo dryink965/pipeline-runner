@@ -44,7 +44,7 @@ class CourseOnlyRunnerWorkflowTests(unittest.TestCase):
         self.assertNotIn("LLM_MODEL: glm-4.7-flash", source)
         self.assertNotIn("xelatex -interaction", source)
         self.assertNotIn("publish_site", source)
-        self.assertIn("bilibili-e2e", workflow["jobs"])
+        self.assertIn("course-intake", workflow["jobs"])
 
     def test_course_notes_production_dispatch_contract_remains(self):
         source = (ROOT / "scripts" / "feishu_course_intake.py").read_text(encoding="utf-8")

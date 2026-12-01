@@ -191,6 +191,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RUNNER_PAT }}
           OWNER_REPO: dryink965/pipeline-runner
           MIN_HOURS_BETWEEN_BUILDS: "4"
+          FAILURE_BACKOFF_MINUTES: "45"
         shell: bash
         run: |
           set +e
@@ -215,7 +216,7 @@ jobs:
           try:
               busy = json.loads(
                   run(["gh", "run", "list", "--repo", owner, "--workflow", "build-pdf.yml",
-                       "--limit", "5", "--json", "status"])
+                       "--limit", "5", "--json", "status,conclusion,createdAt"])
               )
           except Exception as exc:
               print("cannot query build status: %s" % exc)
@@ -227,6 +228,27 @@ jobs:
               raise SystemExit(0)
 
           now = dt.datetime.now(dt.timezone.utc)
+          backoff = dt.timedelta(minutes=float(os.environ.get("FAILURE_BACKOFF_MINUTES", "45")))
+
+          # 失败的编译不会写 built_at（manifest 没被提交），若只按 built_at 节流，
+          # 一次失败会让每一轮心跳都重新点火，十分钟一次地刷飞书。所以先看
+          # 「最近一次编译尝试」本身：失败后进入冷却，别自动连环重试。
+          last_attempt = None
+          for item in busy:
+              if item.get("status") == "completed" and item.get("createdAt"):
+                  try:
+                      last_attempt = (dt.datetime.fromisoformat(
+                          item["createdAt"].replace("Z", "+00:00")), item.get("conclusion"))
+                  except Exception:
+                      last_attempt = None
+                  break
+          if last_attempt and last_attempt[1] != "success":
+              waited = now - last_attempt[0]
+              if waited < backoff:
+                  print("the last build attempt %s; cooling down for %d more minute(s)"
+                        % (last_attempt[1] or "failed",
+                           int((backoff - waited).total_seconds() // 60)))
+                  raise SystemExit(0)
 
           for manifest_path in sorted(Path("textbook-repo/books").glob("*/manifest.json")):
               book_id = manifest_path.parent.name

@@ -268,7 +268,7 @@ jobs:
               exit 0
             fi
 
-            git -C site-repo commit -m "publish: textbook translation package [skip ci]"
+            git -C site-repo commit -m "publish: textbook translation package"
             if git -C site-repo push origin HEAD:main; then
               echo "Textbook artifacts committed to course-notes-site-v3/main."
               echo "Cloudflare Pages deployment is triggered by the site's Git integration and must be verified separately."

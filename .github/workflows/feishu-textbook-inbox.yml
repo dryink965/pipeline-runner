@@ -4,11 +4,26 @@ name: Textbook Feishu intake (private textbook repository)
 # The private repository's scripts and all book data stay in textbook-translation-automation.
 # This workflow only executes them on a public runner; public logs intentionally suppress
 # filenames, message IDs, MinerU output, and any extracted textbook content.
+#
+# Heartbeat instead of cron: GitHub's schedule event stopped firing for this repository
+# (0 scheduled runs while the course lane's self-dispatched heartbeat kept running).
+# Each run dispatches its own successor BEFORE doing work, then paces itself to the
+# 10-minute mark, so a missed tick or a crashed run cannot break the chain.
+# Stop the loop with rearm=false, or disable this workflow in the Actions tab.
 
 on:
-  schedule:
-    - cron: "*/10 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      rearm:
+        description: "Dispatch the next heartbeat at start (false = stop the loop)"
+        required: false
+        default: "true"
+        type: string
+      pace:
+        description: "Sleep until the 10-minute mark before working (false = work immediately)"
+        required: false
+        default: "true"
+        type: string
 
 permissions:
   contents: read
@@ -17,11 +32,70 @@ concurrency:
   group: textbook-feishu-intake
   cancel-in-progress: false
 
+env:
+  OWNER_REPO: dryink965/pipeline-runner
+  HEARTBEAT_FILE: feishu-textbook-inbox.yml
+  HEARTBEAT_MINUTES: "10"
+
 jobs:
   intake:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 180
     steps:
+      - name: Remember when this run started
+        id: self
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+        run: |
+          TS=$(gh api "repos/$OWNER_REPO/actions/runs/${{ github.run_id }}" --jq '.created_at')
+          echo "started_at=$TS" >> "$GITHUB_OUTPUT"
+          echo "this run created at $TS"
+
+      - name: Re-arm next heartbeat
+        if: ${{ inputs.rearm != 'false' }}
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+          SELF_TS: ${{ steps.self.outputs.started_at }}
+        run: |
+          ensure_next() {
+            NEWER=$(gh api "repos/$OWNER_REPO/actions/workflows/$HEARTBEAT_FILE/runs?per_page=6" \
+              --jq --arg t "$SELF_TS" '[.workflow_runs[] | select(.created_at > $t)] | length' 2>/dev/null || echo 0)
+            if [ "${NEWER:-0}" != "0" ]; then
+              echo "successor already dispatched (${NEWER} newer run(s)); skipping"
+              return 0
+            fi
+            gh workflow run "$HEARTBEAT_FILE" --repo "$OWNER_REPO" --ref "$GITHUB_REF_NAME" -f rearm=true -f pace=true
+          }
+          for attempt in 1 2 3; do
+            if ensure_next; then
+              echo "next heartbeat ensured on $GITHUB_REF_NAME"
+              exit 0
+            fi
+            echo "dispatch attempt ${attempt} failed; retrying in 8s"
+            sleep 8
+          done
+          echo "::error::could not dispatch the next heartbeat; the loop stops until this workflow is run again."
+          exit 1
+
+      - name: Pace to the next 10-minute mark
+        if: ${{ inputs.pace != 'false' }}
+        env:
+          SELF_STARTED: ${{ steps.self.outputs.started_at }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, os, time
+          started = os.environ["SELF_STARTED"]
+          t0 = dt.datetime.fromisoformat(started.replace("Z", "+00:00"))
+          step = int(os.environ.get("HEARTBEAT_MINUTES", "10")) * 60
+          left = t0.timestamp() + step - time.time()
+          if left > 0:
+              left = min(left, step + 120)
+              print(f"sleeping {left:.0f}s until the {step // 60}-minute mark")
+              time.sleep(left)
+          else:
+              print("already past the mark; no sleep")
+          PY
+
       - name: Check required secrets
         id: preflight
         env:

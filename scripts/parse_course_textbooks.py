@@ -191,8 +191,11 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
                     timeout=4 * 60 * 60, check=False,
                 )
                 if result.returncode != 0:
-                    tail = (result.stderr or result.stdout or "")[-1800:]
-                    raise RuntimeError(f"MinerU failed on volume {number}: {tail}")
+                    # Never expose MinerU stdout/stderr in the public Runner logs; it may contain private document text.
+                    raise RuntimeError(
+                        f"MinerU failed on volume {number} (exit code {result.returncode}); "
+                        "private parser output was suppressed."
+                    )
                 if not zip_path.is_file():
                     raise RuntimeError(f"MinerU did not create expected ZIP for volume {number}")
                 extracted = temp_root / f"extract_{number:03d}"

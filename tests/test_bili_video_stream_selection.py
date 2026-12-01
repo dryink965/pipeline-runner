@@ -87,8 +87,9 @@ class BiliCookieAndLadderContractTests(unittest.TestCase):
         self.assertIn("for qn in (80, 64):", source)
         self.assertIn("cand = playurl_get(qn, False, [H_UA_SESS])", source)
         # 匿名档：逐级降清晰度（没有 cookie 时的唯一活路）。
+        # 前两档刻意不带 try_look——"试看"语义会把受限视频截成预览片段，属于静默降质。
         self.assertIn("for qn in (64, 32, 16):", source)
-        self.assertIn("cand = playurl_get(qn, True, [H_UA_R, H_UA_B, H_UA])", source)
+        self.assertIn("cand = playurl_get(qn, qn == 16, [H_UA_R, H_UA_B, H_UA])", source)
         # 最后一档：fnval=16 的 durl 整片。
         self.assertIn('fnval="16"', source)
         self.assertIn('print(f"OK video qn={qn} tier={tier_} source={source} bytes=', source)

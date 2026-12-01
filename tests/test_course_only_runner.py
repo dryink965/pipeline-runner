@@ -38,7 +38,7 @@ class CourseOnlyRunnerWorkflowTests(unittest.TestCase):
 
         self.assertIn("course-notes ingest --profile actions", source)
         self.assertIn("private agent repo", source)
-        self.assertIn("Stage-0 handoff", source)
+        self.assertIn("stage-0 handoff", source)
         self.assertNotIn("python -m core.cli generate-lecture", source)
         self.assertNotIn("LLM_API_BASE_URL: https://open.bigmodel.cn", source)
         self.assertNotIn("LLM_MODEL: glm-4.7-flash", source)

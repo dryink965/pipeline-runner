@@ -1,14 +1,6 @@
 name: Course notes pipeline (Bilibili E2E)
 
-# Runs the FULL course-notes pipeline on this PUBLIC repo's free runners:
-#   entry mode A (bilibili_url): download from Bilibili -> stage-0 ingest
-#   entry mode B (feishu_*): download a recording sent to the Feishu bot
-#   -> stage-0 ingest (normalize / part split / Groq ASR)
-#   -> lecture generation (chunk drafting -> global integration -> independent
-#   review, Zhipu free tier) -> XeLaTeX PDF -> publish to course-notes-site-v3
-#   (private repo, auth-gated website) -> Feishu completion/failure notice.
-#
-# Privacy discipline:
+# Course source intake and Stage-0 transcription only. The private agent repository\n# owns the single canonical lecture-generation workflow, model configuration,\n# PDF validation and website publication; Stage 0 dispatches it after ASR completes.\n#\n# Privacy discipline:
 #   - All verbose step output goes to $RUNNER_TEMP files; only error summary
 #     lines are echoed into these (public) logs. No lecture content is logged.
 #   - Raw audio, transcripts and lecture outputs live ONLY in the private

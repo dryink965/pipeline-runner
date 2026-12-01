@@ -1,22 +1,21 @@
-# Course notes pipeline runner
+# Pipeline runner
 
-This repository is the public GitHub Actions intake and Stage-0 orchestration layer for the **course lecture-notes pipeline**. Lecture drafting, global integration, review, PDF generation, and website publication run only in `private-course-notes-agent`.
+This public repository hosts GitHub Actions runners for two separate private workflows: course-material intake and textbook intake/build. Private source files, original PDFs, MinerU outputs, translation Markdown, and manifests remain in their respective private repositories.
 
 ## Responsibilities
 
-- `.github/workflows/feishu-inbox.yml` — course-only Feishu intake heartbeat. It accepts Bilibili links, lecture recordings, board-image batches, and explicitly identified course reference PDFs, then stores course materials in the private `course-notes-inbox` repository.
-- `.github/workflows/course-notes-bilibili.yml` — acquires Bilibili/Feishu media, writes `lecture.yaml`, archives the source, and runs Stage 0 ingestion/transcription. When ASR completes, the private agent repository dispatches its single canonical lecture-generation workflow.
-- `.github/workflows/course-textbook-parse.yml` — locally parses **course/semester reference books** with MinerU Basic. These parsed sources may be cited by lecture notes; this is not the removed general textbook-translation workflow.
-- `scripts/feishu_course_intake.py` — parses incoming course requests, maintains the Feishu interaction state, archives course materials, and dispatches the course-notes workflow.
-- `scripts/parse_course_textbooks.py` — local MinerU parser for the course reference library only.
+- `.github/workflows/feishu-inbox.yml` — course-only Feishu intake heartbeat for Bilibili links, lecture recordings, board images, and explicitly identified course reference PDFs. Course materials are stored in the private `course-notes-inbox` repository.
+- `.github/workflows/feishu-textbook-inbox.yml` — textbook Feishu polling every 15 minutes. It checks out `textbook-translation-automation/book-inbox` with `RUNNER_PAT`, runs the private repository's `scripts/feishu_inbox.py`, and commits parsed outputs plus intake state back to that private branch. Original PDFs are archived as private GitHub Release assets; the public runner log suppresses filenames, message IDs, MinerU output, and extracted content.
+- `.github/workflows/build-pdf.yml` — manually dispatched PDF compiler/publisher. It builds from the private textbook repository, writes the validated PDF and build metadata back to `book-inbox`, and publishes the configured translation package to the V3 site.
+- `.github/workflows/course-notes-bilibili.yml` — acquires Bilibili/Feishu media, writes `lecture.yaml`, archives the source, and runs Stage 0 ingestion/transcription.
+- `.github/workflows/course-textbook-parse.yml` — locally parses course/semester reference books with MinerU Basic. This is separate from the general textbook translation pipeline.
+- `scripts/feishu_course_intake.py` and `scripts/parse_course_textbooks.py` — course-only intake and reference-book parsing scripts.
 
-## Separately retained manual compiler
+## Privacy and execution boundaries
 
-`.github/workflows/build-pdf.yml` is still present as a manually dispatched compiler/publisher for a selected book already stored in the private textbook repository. It is not part of this repository's course-only Feishu intake lane. Its continued use is a separate architecture decision: it checks out `textbook-translation-automation/book-inbox`, writes validated PDF/build metadata back to that private branch, and attempts publication to the V3 translations area. Do not treat its presence as evidence that general textbook intake is integrated into the course runner; reassess this legacy compiler path before making it the default production route.
+The runner repository contains workflow definitions, not textbook data. The textbook intake workflow executes the scripts checked out from the private textbook repository; it does not copy those scripts or the private book into this public repository. The compiler likewise reads from the private repository and pushes its output back there. GitHub Secrets provide access tokens and Feishu credentials; no secret values or book content should be printed in public logs.
 
-## Explicitly out of scope
-
-The legacy general textbook-translation intake and production lane has been removed from this runner. This repository no longer checks out `textbook-translation-automation`, calls its `feishu_inbox.py`, submits ordinary textbook PDFs to the remote MinerU API, or commits translation-lane results. Any independent textbook-translation service must be operated by its own runner/repository.
+The course Feishu lane and textbook Feishu lane are separate workflows with separate private destinations and state.
 
 ## Course material intake
 
@@ -31,8 +30,10 @@ Recordings and Bilibili URLs collect course/lecture metadata and dispatch `cours
 
 ## Required GitHub Actions secrets
 
-- `RUNNER_PAT` — dispatches the next heartbeat and course workflows; scoped to this repository's Actions permissions.
+- `RUNNER_PAT` — read/write access to the private textbook repository (including private Releases), plus dispatch access for runner workflows.
 - `FEISHU_APP_ID` and `FEISHU_APP_SECRET` — Feishu bot authentication.
+- `MINERU_API_TOKEN` — remote MinerU parsing for newly received general textbooks.
+- `FEISHU_CHAT_ID` — optional explicit chat ID; if omitted, the private intake state supplies it.
 - `INBOX_TOKEN` — read/write access to the private `course-notes-inbox` repository.
 - `AGENT_TOKEN` — read/write access to `private-course-notes-agent` for the course production workflow.
 - `SITE_TOKEN` — access required by the optional course-notes site publishing step.

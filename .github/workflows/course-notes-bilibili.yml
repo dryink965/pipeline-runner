@@ -414,69 +414,78 @@ jobs:
           MIRROR_HOSTS = ["upos-sz-mirrorcoso1.bilivideo.com", "upos-sz-mirrorali.bilivideo.com",
                           "upos-sz-mirror08c.bilivideo.com"]
 
-          # --- video: select stream, download m4s into RUNNER_TEMP, verify with ffprobe ---
-          sel = select_video(dash.get("video"), pg.get("duration"), tier == "login")
-          if sel is None:
-              raise SystemExit("ERR playurl returned no usable dash video")
-          if sel.get("need_requery"):
-              play64 = playurl_get(64, False, [H_UA_SESS]) if sessdata else None
-              if play64 is not None:
-                  dash64 = ((play64.get("data") or {}).get("dash") or {})
-                  sel = select_video(dash64.get("video"), pg.get("duration"), True)
-              if sel is None or sel.get("need_requery"):
-                  raise SystemExit("ERR qn64 re-query returned no usable dash video")
-          vstream = sel["stream"]
-          video_path = os.path.join(os.environ.get("RUNNER_TEMP", "."),
-                                    "bili-video-qn%d.m4s" % sel["qn"])
-          vp = urllib.parse.urlparse(vstream["base_url"])
-          vpath_q = vp.path + (("?" + vp.query) if vp.query else "")
-          vhosts = [vp.netloc] + [urllib.parse.urlparse(b).netloc for b in (vstream.get("backup_url") or [])]
-          vseen = set()
-          vcands = []
-          for h in vhosts + MIRROR_HOSTS:
-              if h and h not in vseen:
-                  vseen.add(h)
-                  vcands.append(f"https://{h}{vpath_q}")
-          video_bytes = 0
-          for cand in vcands:
+          # --- video: best-effort; a video failure must never block audio ---
+          def download_video():
+              sel = select_video(dash.get("video"), pg.get("duration"), tier == "login")
+              if sel is None:
+                  print("WARN video unavailable: playurl returned no usable dash video")
+                  return
+              if sel.get("need_requery"):
+                  play64 = playurl_get(64, False, [H_UA_SESS]) if sessdata else None
+                  if play64 is not None:
+                      dash64 = ((play64.get("data") or {}).get("dash") or {})
+                      sel = select_video(dash64.get("video"), pg.get("duration"), True)
+                  if sel is None or sel.get("need_requery"):
+                      print("WARN video unavailable: qn64 re-query returned no usable dash video")
+                      return
+              vstream = sel["stream"]
+              video_path = os.path.join(os.environ.get("RUNNER_TEMP", "."),
+                                        "bili-video-qn%d.m4s" % sel["qn"])
+              vp = urllib.parse.urlparse(vstream["base_url"])
+              vpath_q = vp.path + (("?" + vp.query) if vp.query else "")
+              vhosts = [vp.netloc] + [urllib.parse.urlparse(b).netloc for b in (vstream.get("backup_url") or [])]
+              vseen = set()
+              vcands = []
+              for h in vhosts + MIRROR_HOSTS:
+                  if h and h not in vseen:
+                      vseen.add(h)
+                      vcands.append(f"https://{h}{vpath_q}")
+              video_bytes = 0
+              for cand in vcands:
+                  try:
+                      req = urllib.request.Request(cand, headers={"User-Agent": UA,
+                                                                  "Referer": "https://www.bilibili.com/",
+                                                                  "Cookie": f"buvid3={b3}"})
+                      with urllib.request.urlopen(req, timeout=1800) as resp, open(video_path, "wb") as fh:
+                          total = 0
+                          while True:
+                              chunk = resp.read(1 << 20)
+                              if not chunk:
+                                  break
+                              fh.write(chunk)
+                              total += len(chunk)
+                      if total >= 1 << 20:
+                          video_bytes = total
+                          break
+                  except Exception:
+                      continue
+              if not video_bytes:
+                  try:
+                      os.remove(video_path)
+                  except OSError:
+                      pass
+                  print("WARN video unavailable: stream download failed")
+                  return
               try:
-                  req = urllib.request.Request(cand, headers={"User-Agent": UA,
-                                                              "Referer": "https://www.bilibili.com/",
-                                                              "Cookie": f"buvid3={b3}"})
-                  with urllib.request.urlopen(req, timeout=1800) as resp, open(video_path, "wb") as fh:
-                      total = 0
-                      while True:
-                          chunk = resp.read(1 << 20)
-                          if not chunk:
-                              break
-                          fh.write(chunk)
-                          total += len(chunk)
-                  if total >= 1 << 20:
-                      video_bytes = total
-                      break
+                  probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                          "-of", "csv=p=0", video_path],
+                                         capture_output=True, text=True, timeout=120)
+                  if probe.returncode != 0 or not probe.stdout.strip():
+                      print("WARN video unavailable: ffprobe failed")
+                      return
               except Exception:
-                  continue
-          if not video_bytes:
-              try:
-                  os.remove(video_path)
-              except OSError:
-                  pass
-              raise SystemExit("ERR video stream download failed")
+                  print("WARN video unavailable: ffprobe failed")
+                  return
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+                  fh.write(f"BILI_VIDEO_FILE={video_path}\n")
+                  fh.write(f"BILI_VIDEO_QN={sel['qn']}\n")
+                  fh.write(f"BILI_VIDEO_TIER={sel['tier']}\n")
+              print(f"OK video qn={sel['qn']} tier={sel['tier']} bytes={video_bytes}")
+
           try:
-              probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                      "-of", "csv=p=0", video_path],
-                                     capture_output=True, text=True, timeout=120)
-              if probe.returncode != 0 or not probe.stdout.strip():
-                  raise SystemExit("ERR video ffprobe failed")
-          except SystemExit:
-              raise
-          except Exception:
-              raise SystemExit("ERR video ffprobe failed")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-              fh.write(f"BILI_VIDEO_FILE={video_path}\n")
-              fh.write(f"BILI_VIDEO_QN={sel['qn']}\n")
-              fh.write(f"BILI_VIDEO_TIER={sel['tier']}\n")
-          print(f"OK video qn={sel['qn']} tier={sel['tier']} bytes={video_bytes}")
+              download_video()
+          except Exception as exc:
+              print(f"WARN video unavailable ({type(exc).__name__}: {exc}); continuing with audio only")
 
           audios = dash.get("audio") or []
           if not audios:
@@ -682,7 +691,8 @@ jobs:
           INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
           INBOX_PATH: ${{ github.workspace }}/inbox-checkout
           AGENT_PUSH_TOKEN: ${{ secrets.AGENT_TOKEN }}
-          AGENT_DISPATCH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+          # Dispatch is intentionally deferred to the final step so curated
+          # frames are committed before generate-lecture starts.
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
           set +e
@@ -769,6 +779,52 @@ jobs:
           if [ "${push_ok}" -ne 1 ]; then
             echo "::warning::could not push curated frames after retries (non-fatal)"
           fi
+
+      - name: Dispatch lecture generation after frames
+        if: ${{ steps.stage0.outcome == 'success' }}
+        env:
+          AGENT_DISPATCH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+          import yaml
+          token = os.environ.get("AGENT_DISPATCH_TOKEN", "").strip()
+          if not token:
+              raise SystemExit("AGENT_DISPATCH_TOKEN is missing")
+          course = os.environ["COURSE"]
+          lecture = os.environ["LECTURE"]
+          meta = {}
+          lecture_yaml = Path("inputs") / course / lecture / "lecture.yaml"
+          if lecture_yaml.is_file():
+              try:
+                  meta = yaml.safe_load(lecture_yaml.read_text(encoding="utf-8")) or {}
+              except Exception:
+                  meta = {}
+          site = meta.get("site") or {}
+          payload = {
+              "ref": "main",
+              "inputs": {
+                  "input_path": f"inputs/{course}/{lecture}/transcript_p1.srt",
+                  "course": course,
+                  "lecture": lecture,
+                  "site_course_name": str(site.get("course_name") or course),
+                  "site_lecture_title": str(meta.get("title") or lecture),
+              },
+          }
+          url = ("https://api.github.com/repos/dryink965/private-course-notes-agent/"
+                 "actions/workflows/generate-lecture.yml/dispatches")
+          req = urllib.request.Request(
+              url, data=json.dumps(payload).encode("utf-8"), method="POST",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "pipeline-runner",
+              })
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print(f"generate-lecture dispatched: HTTP {resp.status}")
+          PY
 
       - name: Summarize stage-0 handoff
         if: always()

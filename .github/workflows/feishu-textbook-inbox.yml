@@ -184,3 +184,85 @@ jobs:
 
           echo "::error::Could not publish intake results to the private repository after 3 attempts."
           exit 1
+
+      - name: Rebuild a test preview when new chapters have landed
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+          OWNER_REPO: dryink965/pipeline-runner
+          MIN_HOURS_BETWEEN_BUILDS: "4"
+        shell: bash
+        run: |
+          set +e
+          python3 - <<'PY' > "$RUNNER_TEMP/build-trigger.log" 2>&1
+          import datetime as dt
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          owner = os.environ["OWNER_REPO"]
+          min_hours = float(os.environ.get("MIN_HOURS_BETWEEN_BUILDS", "4"))
+          grace = dt.timedelta(minutes=5)
+
+          def run(args):
+              done = subprocess.run(args, capture_output=True, text=True)
+              if done.returncode != 0:
+                  print("command failed: %s" % " ".join(args[:3]))
+                  return ""
+              return done.stdout.strip()
+
+          try:
+              busy = json.loads(
+                  run(["gh", "run", "list", "--repo", owner, "--workflow", "build-pdf.yml",
+                       "--limit", "5", "--json", "status"])
+              )
+          except Exception as exc:
+              print("cannot query build status: %s" % exc)
+              raise SystemExit(0)
+
+          active = {"in_progress", "queued", "requested", "waiting", "pending"}
+          if any(item.get("status") in active for item in busy):
+              print("a textbook build is already running or queued; skipping this tick")
+              raise SystemExit(0)
+
+          now = dt.datetime.now(dt.timezone.utc)
+
+          for manifest_path in sorted(Path("textbook-repo/books").glob("*/manifest.json")):
+              book_id = manifest_path.parent.name
+              try:
+                  manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              except Exception:
+                  continue
+
+              translated = "books/%s/translated" % book_id
+              last_commit = run(["git", "-C", "textbook-repo", "log", "-1",
+                                 "--format=%aI", "--", translated])
+              if not last_commit:
+                  continue
+              last_change = dt.datetime.fromisoformat(last_commit)
+
+              preview = manifest.get("pdf_build_test") or {}
+              built_at = preview.get("built_at")
+              built = dt.datetime.fromisoformat(built_at) if built_at else None
+
+              if built and last_change <= built + grace:
+                  print("%s: no new chapter since the last preview build" % book_id)
+                  continue
+
+              if built and (now - built) < dt.timedelta(hours=min_hours):
+                  hours = (now - built).total_seconds() / 3600
+                  print("%s: throttled, %.1fh since the last preview (min %.0fh)"
+                        % (book_id, hours, min_hours))
+                  continue
+
+              chapters = len(list((manifest_path.parent / "translated").glob("*.md")))
+              run(["gh", "workflow", "run", "build-pdf.yml", "--repo", owner, "--ref", "main",
+                   "-f", "book_id=%s" % book_id, "-f", "build_scope=test",
+                   "-f", "allow_missing_chars=0"])
+              print("%s: dispatched a test preview build (%d translated files)" % (book_id, chapters))
+              raise SystemExit(0)
+
+          print("no book is ready for a preview build")
+          PY
+          cat "$RUNNER_TEMP/build-trigger.log"

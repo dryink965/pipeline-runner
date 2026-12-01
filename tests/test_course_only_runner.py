@@ -45,6 +45,8 @@ class CourseOnlyRunnerWorkflowTests(unittest.TestCase):
         self.assertNotIn("xelatex -interaction", source)
         self.assertNotIn("publish_site", source)
         self.assertIn("INPUT_LECTURE_TITLE: ${{ inputs.lecture_title }}", source)
+        self.assertIn("INPUT_COURSE_NAME: ${{ inputs.course_name }}", source)
+        self.assertIn('"course_name": os.environ.get("INPUT_COURSE_NAME", "").strip() or os.environ["COURSE"]', source)
         self.assertIn('os.environ.get("INPUT_LECTURE_TITLE", "").strip()', source)
         self.assertIn("course-intake", workflow["jobs"])
 

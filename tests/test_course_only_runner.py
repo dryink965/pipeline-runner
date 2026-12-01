@@ -37,7 +37,7 @@ class CourseOnlyRunnerWorkflowTests(unittest.TestCase):
         workflow = yaml.safe_load(source)
 
         self.assertIn("course-notes ingest --profile actions", source)
-        self.assertIn("private agent repo", source)
+        self.assertIn("private-course-notes-agent", source)
         self.assertIn("stage-0 handoff", source)
         self.assertNotIn("python -m core.cli generate-lecture", source)
         self.assertNotIn("LLM_API_BASE_URL: https://open.bigmodel.cn", source)

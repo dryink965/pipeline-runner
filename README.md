@@ -10,6 +10,10 @@ This repository is the public GitHub Actions intake and Stage-0 orchestration la
 - `scripts/feishu_course_intake.py` — parses incoming course requests, maintains the Feishu interaction state, archives course materials, and dispatches the course-notes workflow.
 - `scripts/parse_course_textbooks.py` — local MinerU parser for the course reference library only.
 
+## Separately retained manual compiler
+
+`.github/workflows/build-pdf.yml` is still present as a manually dispatched compiler/publisher for a selected book already stored in the private textbook repository. It is not part of this repository's course-only Feishu intake lane. Its continued use is a separate architecture decision: it checks out `textbook-translation-automation/book-inbox`, writes validated PDF/build metadata back to that private branch, and attempts publication to the V3 translations area. Do not treat its presence as evidence that general textbook intake is integrated into the course runner; reassess this legacy compiler path before making it the default production route.
+
 ## Explicitly out of scope
 
 The legacy general textbook-translation intake and production lane has been removed from this runner. This repository no longer checks out `textbook-translation-automation`, calls its `feishu_inbox.py`, submits ordinary textbook PDFs to the remote MinerU API, or commits translation-lane results. Any independent textbook-translation service must be operated by its own runner/repository.

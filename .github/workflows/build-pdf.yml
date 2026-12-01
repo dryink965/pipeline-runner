@@ -281,3 +281,126 @@ jobs:
 
           echo "::error::Could not publish textbook artifacts to V3 after 3 attempts."
           exit 1
+
+      - name: Notify Feishu about this build
+        if: always()
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_NOTIFY_CHAT_ID }}
+          BOOK_ID: ${{ inputs.book_id || 'book-20261129154521' }}
+          BUILD_SCOPE: ${{ inputs.build_scope || 'test' }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SITE_URL: ${{ secrets.SITE_PUBLIC_URL }}
+        shell: bash
+        run: |
+          set +e
+          python3 - <<'PY' > "$RUNNER_TEMP/feishu-notify.log" 2>&1
+          import json
+          import os
+          import urllib.request
+
+
+          def post(url, payload, headers=None):
+              body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              req = urllib.request.Request(
+                  url,
+                  data=body,
+                  method="POST",
+                  headers={"Content-Type": "application/json; charset=utf-8", **(headers or {})},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.load(resp)
+
+
+          app_id = os.environ.get("FEISHU_APP_ID", "").strip()
+          app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
+          chat_id = os.environ.get("FEISHU_CHAT_ID", "").strip()
+          book_id = os.environ.get("BOOK_ID", "").strip()
+          scope = os.environ.get("BUILD_SCOPE", "full").strip()
+          status = os.environ.get("JOB_STATUS", "unknown").strip()
+          run_url = os.environ.get("RUN_URL", "").strip()
+          site_url = os.environ.get("SITE_URL", "").strip().rstrip("/")
+
+          if not app_id or not app_secret:
+              print("skip: Feishu app credentials are not configured")
+              raise SystemExit(0)
+
+          if not chat_id:
+              state = "incoming/feishu_state.json"
+              if os.path.exists(state):
+                  try:
+                      with open(state, encoding="utf-8") as fh:
+                          chat_id = (json.load(fh).get("chat_id") or "").strip()
+                  except Exception:
+                      chat_id = ""
+          if not chat_id:
+              print("skip: no Feishu chat id available")
+              raise SystemExit(0)
+
+          title = book_id
+          done = total = None
+          manifest_path = "books/%s/manifest.json" % book_id
+          if os.path.exists(manifest_path):
+              try:
+                  with open(manifest_path, encoding="utf-8") as fh:
+                      manifest = json.load(fh)
+                  title = str(
+                      manifest.get("title")
+                      or manifest.get("source_file_name")
+                      or book_id
+                  )
+                  title = os.path.splitext(title)[0]
+                  chapters = (manifest.get("translation") or {}).get("chapters") or []
+                  if chapters:
+                      total = len(chapters)
+                      done = sum(1 for c in chapters if c.get("status") == "completed")
+              except Exception:
+                  pass
+
+          scope_label = "全书" if scope == "full" else "test 预览"
+          if status == "success":
+              lines = ["✅ 译本已发布到网站", "", "《%s》" % title, "范围：%s" % scope_label]
+              if total:
+                  lines[-1] = "范围：%s　章节：%d/%d 完成" % (scope_label, done, total)
+              if site_url:
+                  lines.append("网站：%s/translations/" % site_url)
+              lines.append("日志：%s" % run_url)
+          else:
+              lines = [
+                  "❌ 教材译本编译未通过",
+                  "",
+                  "《%s》" % title,
+                  "范围：%s　状态：%s" % (scope_label, status),
+                  "日志：%s" % run_url,
+              ]
+
+          try:
+              token = post(
+                  "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+                  {"app_id": app_id, "app_secret": app_secret},
+              ).get("tenant_access_token")
+              if not token:
+                  print("skip: could not obtain tenant token")
+                  raise SystemExit(0)
+              result = post(
+                  "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+                  {
+                      "receive_id": chat_id,
+                      "msg_type": "text",
+                      "content": json.dumps({"text": "\n".join(lines)}, ensure_ascii=False),
+                  },
+                  {"Authorization": "Bearer %s" % token},
+              )
+              print("notification sent, code=%s" % result.get("code"))
+          except Exception as exc:
+              print("notification failed: %s" % type(exc).__name__)
+          PY
+          if grep -q "notification sent" "$RUNNER_TEMP/feishu-notify.log"; then
+            echo "Feishu notification delivered."
+          else
+            echo "::warning::Feishu notification was not delivered; see the private log summary below."
+            tail -3 "$RUNNER_TEMP/feishu-notify.log"
+          fi
+          exit 0

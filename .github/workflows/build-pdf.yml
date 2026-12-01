@@ -5,7 +5,7 @@ name: Build textbook PDF (runner)
 # 构建环境与私有仓一致（同一 build_book.py、同一 texlive 套件与字体）。
 # 日志纪律：本仓库公开、日志人人可读——编译完整输出写入临时文件，只回显
 # ::error::/::warning:: 行与摘要行，书内容不进公开日志。
-# 产物不上传 artifact（公开 artifact 会泄露 PDF），直接提交回私有仓 book-inbox。
+# 产物不上传 artifact（公开 artifact 会泄露 PDF），直接提交回私有仓 book-inbox；随后用 SITE_REPO_TOKEN 发布到私有 V3 网站。
 
 on:
   workflow_dispatch:
@@ -217,4 +217,67 @@ jobs:
           done
 
           echo "::error::Could not publish PDF build after 3 attempts."
+          exit 1
+
+
+      - name: Check out V3 website repository
+        id: checkout-site
+        if: success()
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/course-notes-site-v3
+          ref: main
+          token: \${{ secrets.SITE_REPO_TOKEN }}
+          path: site-repo
+          fetch-depth: 0
+
+      - name: Publish validated PDF, source Markdown and MinerU JSON to V3
+        if: success() && steps.checkout-site.outcome == 'success'
+        env:
+          BOOK_ID: \${{ inputs.book_id || 'current-book' }}
+          BUILD_SCOPE: \${{ inputs.build_scope || 'test' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C site-repo config user.name "textbook-translation-runner"
+          git -C site-repo config user.email "textbook-translation-runner@users.noreply.github.com"
+
+          # Rebuild the catalog against the newest site main on every attempt.
+          # This avoids overwriting concurrent course or translation updates.
+          for attempt in 1 2 3; do
+            echo "Preparing V3 textbook delivery (attempt \${attempt}/3)"
+            git -C site-repo fetch origin main
+            git -C site-repo reset --hard origin/main
+
+            python scripts/publish_to_v3.py \
+              --book-id "$BOOK_ID" \
+              --build-scope "$BUILD_SCOPE" \
+              --site-root site-repo
+
+            node site-repo/scripts/build-translations.mjs \
+              > "$RUNNER_TEMP/translations-build.log" 2>&1 || {
+                echo "::error::V3 translations page generation failed."
+                tail -8 "$RUNNER_TEMP/translations-build.log"
+                exit 1
+              }
+
+            git -C site-repo add translations
+            git -C site-repo diff --cached --check
+            if git -C site-repo diff --cached --quiet; then
+              echo "V3 already contains this exact source commit and build scope."
+              exit 0
+            fi
+
+            git -C site-repo commit -m "publish: textbook translation package [skip ci]"
+            if git -C site-repo push origin HEAD:main; then
+              echo "Textbook artifacts committed to course-notes-site-v3/main."
+              echo "Cloudflare Pages deployment is triggered by the site's Git integration and must be verified separately."
+              exit 0
+            fi
+
+            echo "V3 main advanced during publication; refreshing and retrying."
+            sleep 15
+          done
+
+          echo "::error::Could not publish textbook artifacts to V3 after 3 attempts."
           exit 1

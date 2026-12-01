@@ -451,6 +451,7 @@ jobs:
       - name: Write lecture.yaml
         env:
           BILIBILI_URL: ${{ inputs.bilibili_url }}
+          INPUT_LECTURE_TITLE: ${{ inputs.lecture_title }}
         run: |
           python3 - <<'PY'
           import datetime, os
@@ -470,7 +471,7 @@ jobs:
               "schema_version": 1,
               "course": os.environ["COURSE"],
               "lecture": os.environ["LECTURE"],
-              "title": os.environ.get("VIDEO_TITLE") or os.environ["LECTURE"],
+              "title": os.environ.get("INPUT_LECTURE_TITLE", "").strip() or os.environ.get("VIDEO_TITLE") or os.environ["LECTURE"],
               "date": datetime.date.today().isoformat(),
               "source": source,
               "site": {"source_type": site_type},

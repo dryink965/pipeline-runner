@@ -83,6 +83,13 @@ jobs:
           path: inbox-checkout
           fetch-depth: 0
 
+      - name: Check out runner repo (frames pipeline)
+        if: inputs.bilibili_url != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          path: runner-self
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -698,6 +705,69 @@ jobs:
           if [ $rc -ne 0 ]; then
             echo "::error::stage0 did not complete after retries"
             exit 1
+          fi
+
+      - name: Extract key frames and VLM captions (bilibili video)
+        id: frames
+        if: ${{ steps.stage0.outcome == 'success' && inputs.bilibili_url != '' }}
+        env:
+          # Reuse the existing LLM secret family; nothing is echoed. The script
+          # reads VLM_API_KEY -> ZHIPU_API_KEY -> LLM_API_KEY and skips (never
+          # fails) when none is configured.
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+          VLM_API_KEY: ${{ secrets.VLM_API_KEY }}
+          VLM_API_BASE_URL: ${{ vars.VLM_API_BASE_URL || 'https://open.bigmodel.cn/api/paas/v4' }}
+          VLM_MODEL: ${{ vars.VLM_MODEL || 'glm-4v-flash' }}
+        run: |
+          set +e
+          python3 runner-self/scripts/frames_pipeline.py \
+            --course "$COURSE" \
+            --lecture "$LECTURE" \
+            --video "${BILI_VIDEO_FILE:-}" \
+            --srt-dir "inputs/${COURSE}/${LECTURE}" \
+            --out "inbox-checkout/inbox/${COURSE}/${LECTURE}/frames" \
+            --work-dir "$RUNNER_TEMP" \
+            > "$RUNNER_TEMP/frames.log" 2>&1
+          rc=$?
+          # Only counts/timings/failure reasons are printed, never frame content.
+          tail -20 "$RUNNER_TEMP/frames.log" || true
+          if [ "${rc}" -ne 0 ]; then
+            echo "::warning::frames pipeline exited ${rc}; continuing without figs"
+          fi
+          exit 0
+
+      - name: Commit frames to inbox [skip ci]
+        if: ${{ steps.frames.outcome == 'success' }}
+        env:
+          INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
+        run: |
+          set -e
+          FRAMES_DIR="inbox-checkout/inbox/${COURSE}/${LECTURE}/frames"
+          if [ ! -f "${FRAMES_DIR}/manifest.json" ]; then
+            echo "no curated frames for this lecture; nothing to commit"
+            exit 0
+          fi
+          git -C inbox-checkout add "inbox/${COURSE}/${LECTURE}/frames"
+          if git -C inbox-checkout diff --cached --quiet; then
+            echo "frames unchanged; nothing to commit"
+            exit 0
+          fi
+          git -C inbox-checkout commit -m "frames: curated key frames [skip ci]"
+          push_ok=0
+          for push_attempt in 1 2 3 4; do
+            git -C inbox-checkout fetch origin main
+            git -C inbox-checkout rebase origin/main || git -C inbox-checkout rebase --abort || true
+            if git -C inbox-checkout push \
+              "https://x-access-token:${INBOX_TOKEN}@github.com/dryink965/course-notes-inbox.git" HEAD:main; then
+              push_ok=1
+              break
+            fi
+            echo "frames push attempt ${push_attempt} raced with a concurrent update; retrying after 15s"
+            sleep 15
+          done
+          if [ "${push_ok}" -ne 1 ]; then
+            echo "::warning::could not push curated frames after retries (non-fatal)"
           fi
 
       - name: Summarize stage-0 handoff

@@ -525,7 +525,9 @@ def archive_course_book(
             raise RuntimeError(f"教材 ID 冲突，拒绝覆盖原件：{book_id}")
     else:
         original.parent.mkdir(parents=True, exist_ok=True)
-        temporary_original = original.with_name("original.pdf.tmp")\n        temporary_original.write_bytes(payload)\n        temporary_original.replace(original)
+        temporary_original = original.with_name("original.pdf.tmp")
+        temporary_original.write_bytes(payload)
+        temporary_original.replace(original)
 
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

@@ -1,12 +1,8 @@
-name: Course notes pipeline (Bilibili E2E)
+name: Course media intake and Stage-0 handoff
 
-# Runs the FULL course-notes pipeline on this PUBLIC repo's free runners:
-#   entry mode A (bilibili_url): download from Bilibili -> stage-0 ingest
-#   entry mode B (feishu_*): download a recording sent to the Feishu bot
-#   -> stage-0 ingest (normalize / part split / Groq ASR)
-#   -> lecture generation (chunk drafting -> global integration -> independent
-#   review, Zhipu free tier) -> XeLaTeX PDF -> publish to course-notes-site-v3
-#   (private repo, auth-gated website) -> Feishu completion/failure notice.
+# Course source intake and Stage-0 transcription only. The private agent repository
+# owns the single canonical lecture-generation workflow, model configuration,
+# PDF validation and website publication; Stage 0 dispatches it after ASR completes.
 #
 # Privacy discipline:
 #   - All verbose step output goes to $RUNNER_TEMP files; only error summary
@@ -68,7 +64,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  bilibili-e2e:
+  course-intake:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -459,6 +455,8 @@ jobs:
       - name: Write lecture.yaml
         env:
           BILIBILI_URL: ${{ inputs.bilibili_url }}
+          INPUT_LECTURE_TITLE: ${{ inputs.lecture_title }}
+          INPUT_COURSE_NAME: ${{ inputs.course_name }}
         run: |
           python3 - <<'PY'
           import datetime, os
@@ -478,10 +476,13 @@ jobs:
               "schema_version": 1,
               "course": os.environ["COURSE"],
               "lecture": os.environ["LECTURE"],
-              "title": os.environ.get("VIDEO_TITLE") or os.environ["LECTURE"],
+              "title": os.environ.get("INPUT_LECTURE_TITLE", "").strip() or os.environ.get("VIDEO_TITLE") or os.environ["LECTURE"],
               "date": datetime.date.today().isoformat(),
               "source": source,
-              "site": {"source_type": site_type},
+              "site": {
+                  "source_type": site_type,
+                  "course_name": os.environ.get("INPUT_COURSE_NAME", "").strip() or os.environ["COURSE"],
+              },
               "asr": {"provider": "auto", "language": "zh"},
               "parts": {"target_minutes": 40, "max_mib": 25, "kbps": 64, "encode": "always"},
           }
@@ -550,338 +551,12 @@ jobs:
             exit 1
           fi
 
-      - name: Generate lecture (chunk drafting -> global integration -> independent review)
-        id: generate
-        env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          LLM_PROVIDER: Zhipu
-          LLM_API_BASE_URL: https://open.bigmodel.cn/api/paas/v4
-          LLM_MODEL: glm-4.7-flash
-          OPENAI_TIMEOUT_SECONDS: "300"
-          OPENAI_MAX_RETRIES: "5"
-        run: |
-          set +e
-          python -m core.cli generate-lecture \
-            --input "inputs/${COURSE}/${LECTURE}/transcript_p1.srt" \
-            --output-dir outputs \
-            --course "$COURSE" \
-            --lecture "$LECTURE" \
-            > "$RUNNER_TEMP/generate.log" 2>&1
-          rc=$?
-          if [ $rc -ne 0 ]; then
-            echo "::error::generate failed (rc=${rc}); error lines:"
-            grep -aiE "error|traceback|exception|invalid|failed" "$RUNNER_TEMP/generate.log" | tail -8 || true
-            exit 1
-          fi
-          echo "generate OK"
-
-      - name: Install XeLaTeX and CJK fonts
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends texlive-xetex texlive-luatex texlive-lang-chinese texlive-latex-extra texlive-fonts-recommended texlive-fonts-extra texlive-bibtex-extra fonts-lmodern fonts-noto-cjk ffmpeg
-
-      - name: Register vendored TeX Gyre fonts
-        run: |
-          sudo mkdir -p /usr/share/texmf/fonts/opentype/public/tex-gyre-x
-          sudo install -m 0644 assets/fonts/*.otf /usr/share/texmf/fonts/opentype/public/tex-gyre-x/
-          sudo mktexlsr
-          kpsewhich TeXGyreTermesX-Regular.otf
-          kpsewhich texgyreheros-regular.otf
-
-      - name: Compile PDF with XeLaTeX
-        id: compile-pdf
-        continue-on-error: true
-        run: |
-          OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
-          command -v xelatex
-          set -o pipefail
-          xelatex -interaction=nonstopmode -halt-on-error -output-directory="$OUTPUT_DIR" "$OUTPUT_DIR/lecture.tex" \
-            > "$RUNNER_TEMP/xelatex1.log" 2>&1 || {
-              echo "::error::xelatex pass 1 failed:"; grep -a "^!" "$RUNNER_TEMP/xelatex1.log" | tail -8 || true; exit 1; }
-          xelatex -interaction=nonstopmode -halt-on-error -output-directory="$OUTPUT_DIR" "$OUTPUT_DIR/lecture.tex" \
-            > "$RUNNER_TEMP/xelatex2.log" 2>&1 || {
-              echo "::error::xelatex pass 2 failed:"; grep -a "^!" "$RUNNER_TEMP/xelatex2.log" | tail -8 || true; exit 1; }
-          test -s "$OUTPUT_DIR/lecture.pdf"
-          head -c 5 "$OUTPUT_DIR/lecture.pdf" | grep -q '%PDF-'
-          python -m core.notes.validate_pdf \
-            --pdf "$OUTPUT_DIR/lecture.pdf" \
-            --ir "$OUTPUT_DIR/lecture.ir.json" \
-            --latex-log "$RUNNER_TEMP/xelatex2.log" \
-            > "$RUNNER_TEMP/validate-pdf.log" 2>&1 || {
-              echo "::error::PDF validation failed:"; tail -6 "$RUNNER_TEMP/validate-pdf.log"; exit 1; }
-          echo "PDF compiled and validated"
-
-      - name: Add PDF to V3 site bundle
-        id: attach-pdf
-        if: steps.compile-pdf.outcome == 'success'
-        continue-on-error: true
-        run: |
-          OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
-          export OUTPUT_DIR
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          from core.notes.web_compiler import attach_pdf_to_bundle
-          ir_path = Path(os.environ["OUTPUT_DIR"]) / "lecture.ir.json"
-          ir = json.loads(ir_path.read_text(encoding="utf-8"))
-          print("Added V3 PDF:", attach_pdf_to_bundle(ir, Path(os.environ["OUTPUT_DIR"])))
-          PY
-
-      - name: Write run metadata
-        id: metadata
+      - name: Summarize stage-0 handoff
         if: always()
         env:
-          GENERATE_OUTCOME: ${{ steps.generate.outcome }}
-          PDF_OUTCOME: ${{ steps.compile-pdf.outcome }}
-          ATTACH_PDF_OUTCOME: ${{ steps.attach-pdf.outcome }}
-          MODEL: glm-4.7-flash
-          API_BASE_URL: https://open.bigmodel.cn/api/paas/v4
-          PROVIDER: Zhipu
-        run: |
-          export INPUT_PATH="inputs/${COURSE}/${LECTURE}/transcript_p1.srt"
-          python3 - <<'PY'
-          import hashlib, json, os, re
-          from datetime import datetime, timezone
-          from pathlib import Path
-          input_path = Path(os.environ["INPUT_PATH"])
-          input_paths = [input_path]
-          if re.fullmatch(r"transcript_p\d+", input_path.stem, re.IGNORECASE):
-              input_paths = sorted(
-                  [
-                      path for path in input_path.parent.glob("transcript_p*.srt")
-                      if re.fullmatch(r"transcript_p\d+", path.stem, re.IGNORECASE)
-                  ],
-                  key=lambda path: int(re.fullmatch(r"transcript_p(\d+)", path.stem, re.IGNORECASE).group(1)),
-              )
-          output_dir = Path("outputs") / input_path.relative_to("inputs").parent
-          output_dir.mkdir(parents=True, exist_ok=True)
-          transcript = output_dir / "transcript.txt"
-          ir_path = output_dir / "lecture.ir.json"
-          ir = json.loads(ir_path.read_text(encoding="utf-8")) if ir_path.is_file() else {}
-          pdf_path = output_dir / "lecture.pdf"
-          generation_ok = os.environ.get("GENERATE_OUTCOME") == "success"
-          pdf_file_present = pdf_path.is_file() and pdf_path.stat().st_size > 0
-          pdf_validated = os.environ.get("PDF_OUTCOME") == "success" and pdf_file_present
-          from core.notes.web_compiler import _slug
-          bundle_pdf = output_dir / "v3-site-bundle" / "items" / _slug(os.environ["COURSE"]) / _slug(os.environ["LECTURE"]) / "notes.pdf"
-          pdf_attached = (
-              os.environ.get("ATTACH_PDF_OUTCOME") == "success"
-              and bundle_pdf.is_file() and bundle_pdf.stat().st_size > 0
-          )
-          pdf_ok = pdf_validated and pdf_attached
-          publication_status = (
-              "failed_no_preview" if not generation_ok or not ir_path.is_file()
-              else "partial_review" if ir.get("publication_status") == "partial_review" or not pdf_ok
-              else "complete"
-          )
-          review = ir.get("review") if isinstance(ir.get("review"), dict) else {}
-          if not pdf_ok and generation_ok:
-              review = {
-                  **review,
-                  "failed_stage": review.get("failed_stage") or "pdf_compilation",
-                  "message": review.get("message") or "PDF compilation or validation did not pass; web draft is available for preview but there is no validated PDF.",
-              }
-          metadata = {
-              "schema_version": 2,
-              "status": "lecture_package_generated" if publication_status == "complete" else publication_status,
-              "publication_status": publication_status,
-              "review": review,
-              "completed_stages": {
-                  "transcript": transcript.is_file(),
-                  "chunk_drafting": bool(list((output_dir / ".cache").glob("chunk-*.json"))),
-                  "global_integration": bool(ir_path.is_file()) and (ir.get("review") or {}).get("failed_stage") != "global_integration",
-                  "independent_review": (ir.get("review") or {}).get("status") in {"passed", "needs_revision"},
-                  "review_passed": (ir.get("review") or {}).get("status") == "passed",
-                  "pdf_rendering": pdf_file_present,
-                  "pdf_validation": pdf_validated,
-                  "pdf_bundle_attachment": pdf_attached,
-              },
-              "missing_outputs": [
-                  name for name, exists in {
-                      "lecture.ir.json": ir_path.is_file(),
-                      "lecture.tex": (output_dir / "lecture.tex").is_file(),
-                      "lecture.pdf": pdf_file_present,
-                      "validated_lecture.pdf": pdf_validated,
-                      "v3-site-bundle/notes.pdf": pdf_attached,
-                      "v3-site-bundle": (output_dir / "v3-site-bundle" / "catalog.fragment.json").is_file(),
-                  }.items() if not exists
-              ],
-              "course": os.environ["COURSE"],
-              "lecture": os.environ["LECTURE"],
-              "input": {
-                  "path": str(input_path),
-                  "size_bytes": input_path.stat().st_size,
-                  "sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
-              },
-              "inputs": [
-                  {
-                      "path": str(path),
-                      "size_bytes": path.stat().st_size,
-                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                  }
-                  for path in input_paths
-              ],
-              "transcript": {
-                  "path": str(transcript),
-                  "size_bytes": transcript.stat().st_size if transcript.is_file() else 0,
-              },
-              "model": os.environ.get("MODEL", ""),
-              "provider": os.environ.get("PROVIDER", ""),
-              "api_base_url": os.environ.get("API_BASE_URL", "").rstrip("/"),
-              "workflow": {
-                  "run_id": os.environ["GITHUB_RUN_ID"],
-                  "run_number": os.environ["GITHUB_RUN_NUMBER"],
-                  "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
-                  "repository": os.environ["GITHUB_REPOSITORY"],
-                  "ref": os.environ["GITHUB_REF"],
-                  "commit_sha": os.environ["GITHUB_SHA"],
-              },
-              "created_at": datetime.now(timezone.utc).isoformat(),
-          }
-          path = output_dir / "meta.json"
-          path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          print(f"Wrote package metadata: {path}")
-          PY
-
-      - name: Stage original audio assets
-        if: always()
-        run: |
-          set -e
-          OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
-          INPUT_DIR="inputs/${COURSE}/${LECTURE}"
-          mkdir -p "$OUTPUT_DIR"
-          found=0
-          shopt -s nullglob
-          for audio in "$INPUT_DIR"/audio_p*.mp3 "$INPUT_DIR"/audio_p*.m4a "$INPUT_DIR"/audio_p*.wav "$INPUT_DIR"/audio_p*.aac; do
-            cp "$audio" "$OUTPUT_DIR/"
-            echo "staged $(basename "$audio") ($(stat -c%s "$audio") bytes)"
-            found=1
-          done
-          if [ "$found" -eq 0 ]; then
-            echo "no audio_pN.* assets beside the transcript; publishing text-only"
-          fi
-
-      - name: Check out V3 website repository
-        id: checkout-site
-        if: always() && steps.generate.outcome == 'success'
-        uses: actions/checkout@v4
-        with:
-          repository: dryink965/course-notes-site-v3
-          ref: main
-          token: ${{ secrets.SITE_REPO_TOKEN }}
-          path: site-repo
-
-      - name: Publish package and update website catalog
-        id: publish
-        if: always() && steps.generate.outcome == 'success' && steps.checkout-site.outcome == 'success' && hashFiles('outputs/**/v3-site-bundle/catalog.fragment.json') != ''
-        env:
-          SITE_COURSE_NAME: ${{ inputs.course_name }}
-          SITE_LECTURE_TITLE: ${{ inputs.lecture_title }}
-        run: |
-          set -euo pipefail
-          OUTPUT_DIR="outputs/${COURSE}/${LECTURE}"
-          SITE_COURSE_NAME="${SITE_COURSE_NAME:-$COURSE}"
-          SITE_LECTURE_TITLE="${SITE_LECTURE_TITLE:-${VIDEO_TITLE:-$LECTURE}}"
-          echo "website display names applied (values not echoed here)"
-          ARGS=(--output-dir "$OUTPUT_DIR" --site-root site-repo
-                --course-name "$SITE_COURSE_NAME"
-                --lecture-title "$SITE_LECTURE_TITLE")
-          python -m core.notes.publish_site "${ARGS[@]}" > "$RUNNER_TEMP/publish.log" 2>&1 || {
-            echo "::error::publish_site failed:"; tail -6 "$RUNNER_TEMP/publish.log"; exit 1; }
-          node site-repo/scripts/generate-catalog-pages.mjs site-repo > "$RUNNER_TEMP/catalog.log" 2>&1 || {
-            echo "::error::generate-catalog-pages failed:"; tail -6 "$RUNNER_TEMP/catalog.log"; exit 1; }
-          cd site-repo
-          git config user.name "course-notes-runner"
-          git config user.email "course-notes-runner@users.noreply.github.com"
-          git add catalog.json index.html courses items
-          git diff --cached --check
-          if git diff --cached --quiet; then
-            echo "website already contains this exact lecture package; no commit required"
-          else
-            git commit -m "publish: course lecture package [skip ci]"
-            push_ok=0
-            for push_attempt in 1 2 3 4; do
-              git fetch origin main
-              git rebase origin/main || git rebase --abort
-              if git push origin HEAD:main; then
-                push_ok=1
-                break
-              fi
-              echo "site push attempt ${push_attempt} raced with a concurrent update; retrying after 15s"
-              sleep 15
-            done
-            if [ "$push_ok" -ne 1 ]; then
-              echo "::error::could not push to the site repo after retries (concurrent updates)"
-              exit 1
-            fi
-            echo "published to course-notes-site-v3/main; Cloudflare Pages deploys automatically"
-          fi
-
-      - name: Notify Feishu (completion / failure)
-        if: always()
-        env:
-          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
-          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
-          INPUT_LECTURE_TITLE: ${{ inputs.lecture_title }}
-          SOURCE_BILIBILI_OUTCOME: ${{ steps.source-bilibili.outcome }}
-          SOURCE_FEISHU_OUTCOME: ${{ steps.source-feishu.outcome }}
           STAGE0_OUTCOME: ${{ steps.stage0.outcome }}
-          GENERATE_OUTCOME: ${{ steps.generate.outcome }}
-          PDF_OUTCOME: ${{ steps.compile-pdf.outcome }}
-          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
-        run: |
-          python3 - <<'PY'
-          import json, os, urllib.request
-          app_id = os.environ.get("FEISHU_APP_ID", "")
-          app_secret = os.environ.get("FEISHU_APP_SECRET", "")
-          if not app_id or not app_secret:
-              print("notify skipped: feishu credentials missing")
-              raise SystemExit(0)
-          course = os.environ.get("COURSE", "")
-          lecture = os.environ.get("LECTURE", "")
-          title = (os.environ.get("INPUT_LECTURE_TITLE", "").strip()
-                   or os.environ.get("VIDEO_TITLE", "").strip()
-                   or lecture)
-          source_outcome = (os.environ.get("SOURCE_BILIBILI_OUTCOME", "")
-                            or os.environ.get("SOURCE_FEISHU_OUTCOME", ""))
-          stages = [
-              ("下载音频", source_outcome),
-              ("切分转写", os.environ.get("STAGE0_OUTCOME", "")),
-              ("讲义写作", os.environ.get("GENERATE_OUTCOME", "")),
-              ("PDF 编译", os.environ.get("PDF_OUTCOME", "")),
-              ("网站发布", os.environ.get("PUBLISH_OUTCOME", "")),
-          ]
-          failed_stage = next((name for name, outcome in stages if outcome == "failure"), None)
-          if os.environ.get("PUBLISH_OUTCOME", "") == "success":
-              if os.environ.get("PDF_OUTCOME", "") == "success":
-                  text = (f"🎉 讲义完成并已上架：课程《{course}》讲次《{lecture}》标题《{title}》。\n"
-                          "PDF、网页讲义、逐字稿、音频都已生成；等一两分钟网页部署后打开网站即可查看。")
-              else:
-                  text = (f"✅ 讲义已上架（网页+逐字稿+音频）：课程《{course}》讲次《{lecture}》。\n"
-                          "PDF 编译这次没通过，网页草稿可以先看；重发同一条链接/录音可补 PDF。")
-          else:
-              text = (f"⚠️ 讲义流水线失败于【{failed_stage or '未知环节'}】：课程《{course}》讲次《{lecture}》。\n"
-                      "重发同一条链接或录音即可续跑，已完成的部分会自动复用，不会从头再来。")
-          req = urllib.request.Request(
-              "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-              data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode(),
-              method="POST", headers={"Content-Type": "application/json"})
-          token = json.loads(urllib.request.urlopen(req, timeout=60).read().decode())["tenant_access_token"]
-          body = {"receive_id": "oc_82814d9b030f1ccc0120bae43fa5faa3",
-                  "msg_type": "text",
-                  "content": json.dumps({"text": text}, ensure_ascii=False)}
-          req = urllib.request.Request(
-              "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
-              data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
-              headers={"Authorization": f"Bearer {token}",
-                       "Content-Type": "application/json; charset=utf-8"})
-          resp = json.loads(urllib.request.urlopen(req, timeout=60).read().decode())
-          print(f"notify: code={resp.get('code')}")
-          PY
-
-      - name: Summary
-        if: always()
         run: |
           echo "course=${COURSE} lecture=${LECTURE}"
-          echo "stage0=${{ steps.stage0.outcome }} generate=${{ steps.generate.outcome }} pdf=${{ steps.compile-pdf.outcome }} site=${{ steps.checkout-site.outcome }}"
-          if [ -f "outputs/${COURSE}/${LECTURE}/lecture.pdf" ]; then echo "lecture.pdf: produced"; else echo "lecture.pdf: not produced"; fi
+          echo "stage0=${STAGE0_OUTCOME}"
+          echo "Lecture drafting, PDF compilation and publication are dispatched by private-course-notes-agent after successful cloud ASR."
+          echo "If ASR remains pending_local, no lecture-generation workflow is dispatched; the local transcription handoff remains available."

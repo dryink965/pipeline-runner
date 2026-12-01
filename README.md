@@ -1,23 +1,50 @@
-# pipeline-runner
+# Course notes pipeline runner
 
-Automation runner for my private textbook-translation pipeline.
+This repository is the public GitHub Actions intake and Stage-0 orchestration layer for the **course lecture-notes pipeline**. Lecture drafting, global integration, review, PDF generation, and website publication run only in `private-course-notes-agent`.
 
-**This repository contains only workflow definitions — no book content, no translations, no data.**
+## Responsibilities
 
-The workflows check out my **private** repository (`dryink965/textbook-translation-automation`, which holds all data) using a scoped access token, then run the scheduled jobs of the translation pipeline:
+- `.github/workflows/feishu-inbox.yml` — course-only Feishu intake heartbeat. It accepts Bilibili links, lecture recordings, board-image batches, and explicitly identified course reference PDFs, then stores course materials in the private `course-notes-inbox` repository.
+- `.github/workflows/course-notes-bilibili.yml` — acquires Bilibili/Feishu media, writes `lecture.yaml`, archives the source, and runs Stage 0 ingestion/transcription. When ASR completes, the private agent repository dispatches its single canonical lecture-generation workflow.
+- `.github/workflows/course-textbook-parse.yml` — locally parses **course/semester reference books** with MinerU Basic. These parsed sources may be cited by lecture notes; this is not the removed general textbook-translation workflow.
+- `scripts/feishu_course_intake.py` — parses incoming course requests, maintains the Feishu interaction state, archives course materials, and dispatches the course-notes workflow.
+- `scripts/parse_course_textbooks.py` — local MinerU parser for the course reference library only.
 
-- `feishu-inbox.yml` — the heartbeat (every ~15 minutes): pulls PDFs sent to my Feishu bot, submits them to MinerU for parsing, and kicks `review-translation.yml` / `translate-initial.yml` when they are idle.
-- `review-translation.yml` — reviews the Chinese draft against the English source, item by item (one bounded revision + re-check per item). Auto-scans all books when no `book_id` is given.
-- `translate-initial.yml` — automatic initial translation of newly parsed books with the free-tier Gemini lanes (multi-key rotation); the review pipeline then cross-checks with Zhipu first.
+## Explicitly out of scope
 
-## Why a self-perpetuating heartbeat instead of cron
+The legacy general textbook-translation intake and production lane has been removed from this runner. This repository no longer checks out `textbook-translation-automation`, calls its `feishu_inbox.py`, submits ordinary textbook PDFs to the remote MinerU API, or commits translation-lane results. Any independent textbook-translation service must be operated by its own runner/repository.
 
-GitHub Actions `schedule` (cron) frequently does not fire at all for brand-new repositories (a known platform issue: workflows stay `active`, manual dispatches work, zero scheduled runs). The heartbeat is a self-perpetuating chain instead: every run dispatches its successor at start, then paces itself to the next 15-minute mark before doing any work. Stopping the loop = disabling the workflow in the Actions UI (or dispatching with `rearm=false`).
+## Course material intake
 
-All results (parsed text, translations, PDFs) are pushed back to the **private** repository. Nothing is stored here, and the Actions logs do not contain book content.
+The Feishu course lane supports:
 
-## Why this repository is public
+- Bilibili video URLs;
+- audio/video lecture recordings;
+- board-image batches associated with an existing classroom recording and lecture;
+- course reference PDFs, including the one-shot `课程_` / `course_` marker flow and course/semester catalogue registration.
 
-Public repositories get unmetered Actions minutes on standard runners, while private repositories have a monthly quota. The jobs are lightweight orchestration over private data, so hosting them in a public runner keeps the private repository's quota available for its own release jobs.
+Recordings and Bilibili URLs collect course/lecture metadata and dispatch `course-notes-bilibili.yml`. Board images are archived under the matching lecture, but the current Stage-0 report explicitly marks image processing as deferred to M2; archiving does not yet mean that images are incorporated into generated notes. Course reference PDFs are retained immutably and parsed by the separate local MinerU workflow; selected textbook sections are consumed by the private lecture generator and are not translated as standalone textbooks.
 
-Secrets stored here (as Actions secrets, never in code): a fine-grained PAT scoped to the private repository, Feishu app credentials, a MinerU API token, and free-tier LLM API keys (Gemini + Zhipu).
+## Required GitHub Actions secrets
+
+- `RUNNER_PAT` — dispatches the next heartbeat and course workflows; scoped to this repository's Actions permissions.
+- `FEISHU_APP_ID` and `FEISHU_APP_SECRET` — Feishu bot authentication.
+- `INBOX_TOKEN` — read/write access to the private `course-notes-inbox` repository.
+- `AGENT_TOKEN` — read/write access to `private-course-notes-agent` for the course production workflow.
+- `SITE_TOKEN` — access required by the optional course-notes site publishing step.
+
+Secrets are injected only by GitHub Actions and must never be committed or printed.
+
+## Heartbeat
+
+The intake workflow uses a self-perpetuating `workflow_dispatch` chain rather than cron. Each run dispatches its successor before processing and paces itself to approximately 15 minutes from its creation time. Stop the chain with `rearm=false` or disable the workflow in GitHub Actions.
+
+## Validation
+
+Run the unit tests with:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The workflow static-check job validates Python compilation, tests, and YAML structure on pull requests.

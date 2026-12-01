@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Feishu course lane: Bilibili links and recordings -> course-notes pipeline.
 
-Runs every heartbeat round (feishu-inbox.yml) alongside the translation lane,
-in the same p2p chat. This lane claims:
+Runs as the course-only intake handler from feishu-inbox.yml. It claims:
   - text messages containing Bilibili links (www.bilibili.com / b23.tv)
   - audio/video file messages (mp3/m4a/aac/wav/flac/ogg/opus/mp4/mov/mkv/webm)
   - image messages, assigned to a course/lecture and stored under inbox/.../board/
   - course reference PDFs prefixed with 课程_ or course_, archived immutably under books/<book-id>/ and indexed by course + semester
+
+This runner does not perform general textbook translation. Course reference PDFs
+are retained and parsed locally as source material that lecture notes may cite.
 
 Interaction protocol:
   - recordings/Bilibili: course + lecture, then one lecture title

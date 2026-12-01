@@ -1,11 +1,11 @@
 # Course notes pipeline runner
 
-This repository is the public GitHub Actions orchestration layer for the **course lecture-notes pipeline**. It does not contain lecture content, source recordings, transcripts, generated notes, PDFs, or credentials.
+This repository is the public GitHub Actions intake and Stage-0 orchestration layer for the **course lecture-notes pipeline**. Lecture drafting, global integration, review, PDF generation, and website publication run only in `private-course-notes-agent`.
 
 ## Responsibilities
 
 - `.github/workflows/feishu-inbox.yml` — course-only Feishu intake heartbeat. It accepts Bilibili links, lecture recordings, board-image batches, and explicitly identified course reference PDFs, then stores course materials in the private `course-notes-inbox` repository.
-- `.github/workflows/course-notes-bilibili.yml` — executes the course-notes production pipeline: source acquisition, Stage 0 ingestion/transcription, lecture drafting and global integration, review, deterministic XeLaTeX PDF generation, and optional site publishing.
+- `.github/workflows/course-notes-bilibili.yml` — acquires Bilibili/Feishu media, writes `lecture.yaml`, archives the source, and runs Stage 0 ingestion/transcription. When ASR completes, the private agent repository dispatches its single canonical lecture-generation workflow.
 - `.github/workflows/course-textbook-parse.yml` — locally parses **course/semester reference books** with MinerU Basic. These parsed sources may be cited by lecture notes; this is not the removed general textbook-translation workflow.
 - `scripts/feishu_course_intake.py` — parses incoming course requests, maintains the Feishu interaction state, archives course materials, and dispatches the course-notes workflow.
 - `scripts/parse_course_textbooks.py` — local MinerU parser for the course reference library only.
@@ -23,7 +23,7 @@ The Feishu course lane supports:
 - board-image batches associated with an existing classroom recording and lecture;
 - course reference PDFs, including the one-shot `课程_` / `course_` marker flow and course/semester catalogue registration.
 
-Recordings and Bilibili URLs collect course/lecture metadata and dispatch `course-notes-bilibili.yml`. Board images are archived under the matching lecture and become available to the course pipeline. Course reference PDFs are retained immutably and parsed by the separate local MinerU workflow; they are not automatically translated.
+Recordings and Bilibili URLs collect course/lecture metadata and dispatch `course-notes-bilibili.yml`. Board images are archived under the matching lecture, but the current Stage-0 report explicitly marks image processing as deferred to M2; archiving does not yet mean that images are incorporated into generated notes. Course reference PDFs are retained immutably and parsed by the separate local MinerU workflow; selected textbook sections are consumed by the private lecture generator and are not translated as standalone textbooks.
 
 ## Required GitHub Actions secrets
 

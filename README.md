@@ -33,7 +33,6 @@ Recordings and Bilibili URLs collect course/lecture metadata and dispatch `cours
 - `RUNNER_PAT` — read/write access to the private textbook repository (including private Releases), plus dispatch access for runner workflows.
 - `FEISHU_APP_ID` and `FEISHU_APP_SECRET` — Feishu bot authentication.
 - `MINERU_API_TOKEN` — remote MinerU parsing for newly received general textbooks.
-- `FEISHU_CHAT_ID` — optional explicit chat ID; if omitted, the private intake state supplies it.
 - `INBOX_TOKEN` — read/write access to the private `course-notes-inbox` repository.
 - `AGENT_TOKEN` — read/write access to `private-course-notes-agent` for the course production workflow.
 - `SITE_TOKEN` — access required by the optional course-notes site publishing step.

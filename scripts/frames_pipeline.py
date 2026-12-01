@@ -416,6 +416,63 @@ def compress_to_budget(
 
 
 # ---------------------------------------------------------------------------
+# optional video cover
+# ---------------------------------------------------------------------------
+
+BV_RE = re.compile(r"BV[0-9A-Za-z]{8,12}")
+COVER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+def extract_bvid(url: str) -> Optional[str]:
+    match = BV_RE.search(url or "")
+    return match.group(0) if match else None
+
+
+def fetch_bilibili_cover(url: str, work_dir: Path) -> Optional[Path]:
+    """Download the video's public cover image into ``work_dir``.
+
+    Best-effort: the cover is a nice-to-have for the first page and any failure
+    simply returns ``None``. Never logs the URL or any response body.
+    """
+    import urllib.request
+
+    bvid = extract_bvid(url)
+    if not bvid:
+        return None
+    try:
+        request = urllib.request.Request(
+            f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
+            headers={"User-Agent": COVER_UA},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+        pic = ((payload.get("data") or {}).get("pic") or "").strip()
+        if not pic:
+            return None
+        if pic.startswith("//"):
+            pic = "https:" + pic
+        if not pic.startswith("http"):
+            return None
+        image_request = urllib.request.Request(
+            pic,
+            headers={"User-Agent": COVER_UA, "Referer": "https://www.bilibili.com/"},
+        )
+        with urllib.request.urlopen(image_request, timeout=60) as response:
+            data = response.read(8 * 1024 * 1024 + 1)
+        if not data or len(data) > 8 * 1024 * 1024:
+            return None
+        work_dir.mkdir(parents=True, exist_ok=True)
+        destination = work_dir / "cover-source.img"
+        destination.write_bytes(data)
+        return destination
+    except Exception:  # noqa: BLE001 - cover is optional
+        return None
+
+
+# ---------------------------------------------------------------------------
 # VLM client
 # ---------------------------------------------------------------------------
 
@@ -708,6 +765,7 @@ def run_pipeline(
     max_raw: int = DEFAULT_MAX_RAW,
     cols: int = SHEET_COLS,
     rows: int = SHEET_ROWS,
+    cover_file: Optional[Path] = None,
 ) -> PipelineResult:
     started = time.time()
 
@@ -861,10 +919,25 @@ def run_pipeline(
         shutil.rmtree(frames_dir, ignore_errors=True)
         return done("skipped", "export_failed", raw_frames=len(raw_frames), sheets=sheets)
 
+    cover_name: Optional[str] = None
+    if cover_file is not None and cover_file.is_file():
+        cover_destination = frames_dir / "cover.jpg"
+        size, ok = compress_to_budget(
+            cover_file, cover_destination, max_bytes,
+            widths=(None, 854, 640),
+        )
+        if cover_destination.is_file() and cover_destination.stat().st_size > 0:
+            cover_name = "cover.jpg"
+            if not ok:
+                log("frames: warn cover above budget (bytes=%d)" % size)
+
     manifest = build_manifest(entries)
+    if cover_name:
+        manifest["cover"] = cover_name
     (frames_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    log("frames: cover=%s" % ("yes" if cover_name else "no"))
     return done(
         "ok",
         selected=len(entries),
@@ -899,6 +972,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--course", default=os.environ.get("COURSE", ""))
     parser.add_argument("--lecture", default=os.environ.get("LECTURE", ""))
     parser.add_argument("--video", default=os.environ.get("BILI_VIDEO_FILE", ""))
+    parser.add_argument("--bilibili-url", default=os.environ.get("BILIBILI_URL", ""))
     parser.add_argument("--srt-dir", default="")
     parser.add_argument("--out", default="")
     parser.add_argument("--work-dir", default=os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
@@ -918,6 +992,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         out_dir = Path("inbox-checkout") / "inbox" / args.course / args.lecture / "frames"
     work_dir = Path(args.work_dir) / "frames-work"
+    cover_file = (
+        fetch_bilibili_cover(args.bilibili_url, work_dir)
+        if (args.bilibili_url or "").strip() and video is not None and video.is_file()
+        else None
+    )
 
     try:
         result = run_pipeline(
@@ -930,6 +1009,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_bytes=args.max_bytes,
             per_interval=args.per_interval,
             max_raw=args.max_raw,
+            cover_file=cover_file,
         )
     except Exception as exc:  # noqa: BLE001 - never fail the workflow on frames
         log("frames: skipped reason=unexpected_error type=%s" % type(exc).__name__)

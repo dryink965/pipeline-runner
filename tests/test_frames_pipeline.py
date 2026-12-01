@@ -114,6 +114,12 @@ class NamingTests(unittest.TestCase):
 
 
 class CropAndVlmParsingTests(unittest.TestCase):
+    def test_extract_bvid(self):
+        self.assertEqual(fp.extract_bvid("https://www.bilibili.com/video/BV1xx411c7mD?p=2"),
+                         "BV1xx411c7mD")
+        self.assertIsNone(fp.extract_bvid("https://example.com/no-bv"))
+        self.assertIsNone(fp.extract_bvid(""))
+
     def test_parse_cropdetect_takes_last_tuple(self):
         log = "crop=1920:1080:0:0\ncrop=1920:1010:0:35\n"
         self.assertEqual(fp.parse_cropdetect(log), (1920, 1010, 0, 35))
@@ -262,6 +268,12 @@ class FfmpegPipelineTests(unittest.TestCase):
         self._srt()
         client, calls = self._client()
         out = self.tmp / "out" / "frames"
+        cover = self.tmp / "cover-src.png"
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc=size=800x450", "-frames:v", "1", str(cover)],
+            check=True,
+        )
         result = fp.run_pipeline(
             video=self.video,
             srt_dir=self.tmp,
@@ -274,6 +286,7 @@ class FfmpegPipelineTests(unittest.TestCase):
             max_raw=4,
             cols=2,
             rows=2,
+            cover_file=cover,
         )
         self.assertEqual(result.status, "ok")
         self.assertGreaterEqual(calls["n"], 1)
@@ -282,6 +295,9 @@ class FfmpegPipelineTests(unittest.TestCase):
         manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["version"], 1)
         self.assertEqual(len(manifest["frames"]), result.selected)
+        self.assertEqual(manifest.get("cover"), "cover.jpg")
+        self.assertTrue((out / "cover.jpg").is_file())
+        self.assertLessEqual((out / "cover.jpg").stat().st_size, 300 * 1024)
         for entry in manifest["frames"]:
             image = out / entry["file"]
             self.assertTrue(image.is_file())

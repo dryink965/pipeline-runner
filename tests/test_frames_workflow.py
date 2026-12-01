@@ -31,6 +31,8 @@ class FramesWorkflowTests(unittest.TestCase):
                         names.index("Extract key frames and VLM captions (bilibili video)"))
         step = self.by_name["Extract key frames and VLM captions (bilibili video)"]
         self.assertIn("runner-self/scripts/frames_pipeline.py", step["run"])
+        self.assertIn('--bilibili-url "${BILIBILI_URL:-}"', step["run"])
+        self.assertEqual(step["env"]["BILIBILI_URL"], "${{ inputs.bilibili_url }}")
         self.assertIn('--srt-dir "inputs/${COURSE}/${LECTURE}"', step["run"])
         self.assertIn('inbox/${COURSE}/${LECTURE}/frames', step["run"])
         self.assertIn("steps.stage0.outcome == 'success'", step["if"])

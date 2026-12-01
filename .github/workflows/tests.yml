@@ -1,0 +1,47 @@
+name: Unit tests (runner scripts)
+
+# 本仓的 tests/ 一直存在，但从来没有任何工作流跑过它。
+# 后果：所有「只影响正确性、不影响跑得通」的改动都没有护栏——
+# 例如 2026-12-01 改 B站清晰度选择阶梯时，测试是本地手工跑的，
+# 谁把它改回去都不会红。按质量优先原则，这类静默退化必须被拦住。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-unit-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: python -m pip install --quiet --disable-pip-version-check pyyaml pypdf
+
+      - name: Report ffmpeg availability
+        # 分镜相关用例在缺 ffmpeg 时会自行 skip，这里把事实写进日志，
+        # 免得「跳过 12 项」被误读成「全部通过」。
+        run: |
+          command -v ffmpeg && ffmpeg -version | head -1 || echo "ffmpeg 不可用：依赖 ffmpeg 的用例将 skip"
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v

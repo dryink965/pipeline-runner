@@ -778,7 +778,7 @@ def main() -> int:
                     if not dry_run:
                         fs.reply(
                             message_id,
-                            f"✅ 已归档《{result['title']}》到【{course_name} / {semester_name}】教材库。\\n"
+                            f"✅ 已归档《{result['title']}》到【{course_name} / {semester_name}】教材库。\n"
                             f"教材 ID：{result['book_id']}\\n"
                             "原始 PDF 已保留；MinerU 本地解析任务将在归档提交后启动。后续讲次可在 lecture.yaml 中引用这个教材 ID。",
                         )

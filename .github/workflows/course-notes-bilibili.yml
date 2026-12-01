@@ -719,14 +719,12 @@ jobs:
           VLM_API_KEY: ${{ secrets.VLM_API_KEY }}
           VLM_API_BASE_URL: ${{ vars.VLM_API_BASE_URL || 'https://open.bigmodel.cn/api/paas/v4' }}
           VLM_MODEL: ${{ vars.VLM_MODEL || 'glm-4v-flash' }}
-          BILIBILI_URL: ${{ inputs.bilibili_url }}
         run: |
           set +e
           python3 runner-self/scripts/frames_pipeline.py \
             --course "$COURSE" \
             --lecture "$LECTURE" \
             --video "${BILI_VIDEO_FILE:-}" \
-            --bilibili-url "${BILIBILI_URL:-}" \
             --srt-dir "inputs/${COURSE}/${LECTURE}" \
             --out "inbox-checkout/inbox/${COURSE}/${LECTURE}/frames" \
             --work-dir "$RUNNER_TEMP" \

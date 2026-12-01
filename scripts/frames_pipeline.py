@@ -419,57 +419,32 @@ def compress_to_budget(
 # optional video cover
 # ---------------------------------------------------------------------------
 
-BV_RE = re.compile(r"BV[0-9A-Za-z]{8,12}")
-COVER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-)
+def extract_cover_frame(video: Optional[Path], work_dir: Path) -> Optional[Path]:
+    """Extract the video's first frame as a cover source image.
 
-
-def extract_bvid(url: str) -> Optional[str]:
-    match = BV_RE.search(url or "")
-    return match.group(0) if match else None
-
-
-def fetch_bilibili_cover(url: str, work_dir: Path) -> Optional[Path]:
-    """Download the video's public cover image into ``work_dir``.
-
-    Best-effort: the cover is a nice-to-have for the first page and any failure
-    simply returns ``None``. Never logs the URL or any response body.
+    Best-effort: a missing video, missing ffmpeg or a failed extraction returns
+    ``None`` so the frames bundle is still produced without a cover. The cover
+    is never described in the manifest and its pixels are never logged.
     """
-    import urllib.request
-
-    bvid = extract_bvid(url)
-    if not bvid:
+    if video is None or not video.is_file():
         return None
+    if not shutil.which("ffmpeg"):
+        return None
+    destination = work_dir / "cover-source.jpg"
     try:
-        request = urllib.request.Request(
-            f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
-            headers={"User-Agent": COVER_UA},
-        )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read().decode("utf-8", "replace"))
-        pic = ((payload.get("data") or {}).get("pic") or "").strip()
-        if not pic:
-            return None
-        if pic.startswith("//"):
-            pic = "https:" + pic
-        if not pic.startswith("http"):
-            return None
-        image_request = urllib.request.Request(
-            pic,
-            headers={"User-Agent": COVER_UA, "Referer": "https://www.bilibili.com/"},
-        )
-        with urllib.request.urlopen(image_request, timeout=60) as response:
-            data = response.read(8 * 1024 * 1024 + 1)
-        if not data or len(data) > 8 * 1024 * 1024:
-            return None
         work_dir.mkdir(parents=True, exist_ok=True)
-        destination = work_dir / "cover-source.img"
-        destination.write_bytes(data)
-        return destination
-    except Exception:  # noqa: BLE001 - cover is optional
+        proc = _run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(video), "-frames:v", "1", "-q:v", "2", str(destination),
+            ],
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
         return None
+    if proc.returncode != 0 or not destination.is_file():
+        return None
+    return destination if destination.stat().st_size > 0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -932,8 +907,6 @@ def run_pipeline(
                 log("frames: warn cover above budget (bytes=%d)" % size)
 
     manifest = build_manifest(entries)
-    if cover_name:
-        manifest["cover"] = cover_name
     (frames_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -972,7 +945,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--course", default=os.environ.get("COURSE", ""))
     parser.add_argument("--lecture", default=os.environ.get("LECTURE", ""))
     parser.add_argument("--video", default=os.environ.get("BILI_VIDEO_FILE", ""))
-    parser.add_argument("--bilibili-url", default=os.environ.get("BILIBILI_URL", ""))
     parser.add_argument("--srt-dir", default="")
     parser.add_argument("--out", default="")
     parser.add_argument("--work-dir", default=os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
@@ -992,11 +964,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         out_dir = Path("inbox-checkout") / "inbox" / args.course / args.lecture / "frames"
     work_dir = Path(args.work_dir) / "frames-work"
-    cover_file = (
-        fetch_bilibili_cover(args.bilibili_url, work_dir)
-        if (args.bilibili_url or "").strip() and video is not None and video.is_file()
-        else None
-    )
+    cover_file = extract_cover_frame(video, work_dir)
 
     try:
         result = run_pipeline(

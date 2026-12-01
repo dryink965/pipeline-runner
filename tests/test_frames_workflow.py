@@ -59,6 +59,39 @@ class FramesWorkflowTests(unittest.TestCase):
         # Only the temp path is passed around; never a URL/title/cookie.
         self.assertNotIn("BILIBILI_SESSDATA:", self.by_name["Extract key frames and VLM captions (bilibili video)"]["run"])
 
+    def test_video_failure_is_warn_only_and_never_blocks_audio(self):
+        """Owner decision 2026-12-01: a video failure must not block audio.mp3."""
+        run = self.by_name["Download Bilibili audio (title captured here)"]["run"]
+        self.assertIn("def download_video():", run)
+        self.assertIn("WARN video unavailable", run)
+        # every video failure path returns instead of raising
+        self.assertNotIn('raise SystemExit("ERR video', run)
+        self.assertNotIn('raise SystemExit("ERR qn64', run)
+        # audio remains mandatory
+        self.assertIn('raise SystemExit("ERR playurl returned no dash audio")', run)
+        # the call site is guarded so an unexpected exception cannot abort the step
+        self.assertIn("except Exception as exc:", run)
+
+    def test_generation_dispatch_happens_after_frames_commit(self):
+        """Owner decision 2026-12-01: commit curated frames first, dispatch second."""
+        names = [step.get("name") for step in self.steps]
+        frames_at = names.index("Commit frames to inbox [skip ci]")
+        dispatch_at = names.index("Dispatch lecture generation after frames")
+        self.assertLess(frames_at, dispatch_at)
+
+        dispatch = self.by_name["Dispatch lecture generation after frames"]
+        self.assertEqual(dispatch["if"], "${{ steps.stage0.outcome == 'success' }}")
+        self.assertIn("generate-lecture.yml/dispatches", dispatch["run"])
+        self.assertIn("transcript_p1.srt", dispatch["run"])
+        self.assertIn("lecture.yaml", dispatch["run"])
+        self.assertEqual(dispatch["env"]["AGENT_DISPATCH_TOKEN"], "${{ secrets.AGENT_TOKEN }}")
+
+    def test_stage0_no_longer_dispatches_inline(self):
+        """The pipeline dispatches inline when AGENT_DISPATCH_TOKEN is set; the workflow
+        must leave it unset so exactly one dispatch runs, and it runs after frames."""
+        stage0_env = self.by_name["Stage-0 ingest (normalize, part split, Groq ASR) with quota-aware retries"]["env"]
+        self.assertNotIn("AGENT_DISPATCH_TOKEN", stage0_env)
+
 
 if __name__ == "__main__":
     unittest.main()

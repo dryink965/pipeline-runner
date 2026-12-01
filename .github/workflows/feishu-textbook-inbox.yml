@@ -69,6 +69,7 @@ jobs:
           echo "Textbook Feishu intake completed. Private processing details are not printed to this public log."
 
       - name: Commit parsed results and intake state to the private repository
+        if: steps.preflight.outputs.ready == 'true'
         shell: bash
         run: |
           set -euo pipefail

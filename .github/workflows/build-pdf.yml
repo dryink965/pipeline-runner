@@ -142,6 +142,16 @@ jobs:
           grep -E '^::(error|warning|notice)::' "${RUNNER_TEMP}/build_output.log" || true
           grep -E '^Built and structurally validated' "${RUNNER_TEMP}/build_output.log" || true
           if [ "$code" -ne 0 ]; then
+            # 失败原因只走私有通道（飞书 + 私有仓日志），不进公开日志：
+            # 先只挑错误行（TeX 的 "!" 行、Python traceback 行、pandoc 报错），
+            # 排除 "l.NNN <源码片段>" 这类会带出书正文的上下文行。
+            : > "${RUNNER_TEMP}/build_failure.txt"
+            grep -E '^(! |Traceback|  File "|CalledProcessError|[A-Za-z_.]*Error:|pandoc:)' \
+              "${RUNNER_TEMP}/build_output.log" | tail -n 40 >> "${RUNNER_TEMP}/build_failure.txt" || true
+            if [ ! -s "${RUNNER_TEMP}/build_failure.txt" ]; then
+              tail -n 12 "${RUNNER_TEMP}/build_output.log" >> "${RUNNER_TEMP}/build_failure.txt" || true
+            fi
+            echo "failure excerpt captured: $(wc -l < "${RUNNER_TEMP}/build_failure.txt") line(s)"
             echo "::error::build_book.py failed (exit ${code}). Full log is NOT printed here (public log hygiene)."
             exit 1
           fi
@@ -375,6 +385,19 @@ jobs:
                   "范围：%s　状态：%s" % (scope_label, status),
                   "日志：%s" % run_url,
               ]
+              # 失败原因：私有通道，只在飞书里给你看，不进公开日志。
+              excerpt_path = os.path.join(os.environ.get("RUNNER_TEMP", ""), "build_failure.txt")
+              try:
+                  with open(excerpt_path, encoding="utf-8") as fh:
+                      excerpt = [ln.rstrip() for ln in fh if ln.strip()]
+              except Exception:
+                  excerpt = []
+              if excerpt:
+                  lines.append("")
+                  lines.append("错误摘要：")
+                  lines.extend("· %s" % ln[:180] for ln in excerpt[-12:])
+                  lines.append("")
+                  lines.append("（只摘了错误行，完整日志从上面的链接看）")
 
           try:
               token = post(

@@ -105,6 +105,7 @@ jobs:
       - name: Resolve course/lecture/mode (seed bilibili cookie when needed)
         env:
           BILIBILI_URL: ${{ inputs.bilibili_url }}
+          BILIBILI_SESSDATA: ${{ secrets.BILIBILI_SESSDATA }}
           FEISHU_FILE_ID: ${{ inputs.feishu_message_id }}
           FEISHU_FILE_NAME: ${{ inputs.feishu_file_name }}
           INPUT_COURSE: ${{ inputs.course }}
@@ -136,6 +137,14 @@ jobs:
           lines = [".bilibili.com\tTRUE\t/\tTRUE\t0\tbuvid3\t%s\n" % b3]
           if b4:
               lines.append(".bilibili.com\tTRUE\t/\tTRUE\t0\tbuvid4\t%s\n" % b4)
+          # SESSDATA is injected only by GitHub Actions. Append its cookie line
+          # when configured; never echo the secret value into the (public) log.
+          sessdata_value = os.environ.get("BILIBILI_SESSDATA", "").strip()
+          if sessdata_value:
+              lines.append(".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\t%s\n" % sessdata_value)
+              print("sessdata: enabled")
+          else:
+              print("sessdata: not configured")
           path = os.path.join(os.environ.get("RUNNER_TEMP", "."), "bili-cookies.txt")
           with open(path, "w", encoding="utf-8") as fh:
               fh.write("# Netscape HTTP Cookie File\n" + "".join(lines))
@@ -199,7 +208,7 @@ jobs:
           # Bilibili API-only audio download (no www.bilibili.com webpage request).
           # Ladder logic: each endpoint tries multiple header combos; a Referer header on
           # view/nav triggers risk-control 412, so Referer is only used for playurl/CDN.
-          import base64, hashlib, json, os, random, re, string, sys, time, urllib.parse, urllib.request, uuid
+          import base64, hashlib, json, os, random, re, string, subprocess, sys, time, urllib.parse, urllib.request, uuid
           from pathlib import Path
 
           dest = Path(sys.argv[1])
@@ -233,24 +242,31 @@ jobs:
                   return -1, {}, f"{type(e).__name__}: {e}"
 
 
-          def ladder(name, url_, combos, need_code_zero=True):
+          def ladder(name, url_, combos, need_code_zero=True, fatal=True, quiet=False):
               for i, hdrs in enumerate(combos, 1):
                   s, j, err = get_json(url_, hdrs)
                   code = j.get("code")
-                  print(f"NOTE {name} try{i} status={s} code={code}" + (f" err={err}" if err else ""))
+                  if not quiet:
+                      print(f"NOTE {name} try{i} status={s} code={code}" + (f" err={err}" if err else ""))
                   if s == 200 and (code == 0 or not need_code_zero):
                       return j
-              raise SystemExit(f"ERR {name}: all combos failed")
+              if fatal:
+                  raise SystemExit(f"ERR {name}: all combos failed")
+              return None
 
 
-          # --- buvid3: prefer the real one seeded by the resolve step, else finger/spi ---
+          # --- cookies: read both buvid3 and SESSDATA from the resolve-step file ---
           b3 = ""
+          sessdata = ""
           ck = os.environ.get("BILI_COOKIE_FILE", "")
           if ck and os.path.isfile(ck):
               txt = open(ck, encoding="utf-8", errors="replace").read()
               m2 = re.search(r"buvid3\s+(\S+)", txt)
               if m2:
                   b3 = m2.group(1)
+              m3 = re.search(r"(?:^|[\s])SESSDATA\s+(\S+)", txt)
+              if m3:
+                  sessdata = m3.group(1)
           if b3:
               print("NOTE buvid3 from cookie file")
           else:
@@ -261,10 +277,13 @@ jobs:
           if not b3:
               b3 = f"{uuid.uuid4()}infoc"
               print("NOTE buvid3 fabricated")
+          print("NOTE sessdata from cookie file: %s" % ("yes" if sessdata else "no"))
 
           H_UA = {"User-Agent": UA}
           H_UA_B = {"User-Agent": UA, "Cookie": f"buvid3={b3}"}
           H_UA_R = {"User-Agent": UA, "Referer": "https://www.bilibili.com/", "Cookie": f"buvid3={b3}"}
+          H_UA_SESS = {"User-Agent": UA, "Referer": "https://www.bilibili.com/",
+                       "Cookie": f"buvid3={b3}; SESSDATA={sessdata}"}
 
           # --- BV + page from url ---
           m = re.search(r"BV[0-9A-Za-z]{8,12}", url)
@@ -311,21 +330,151 @@ jobs:
               }
 
 
-          # --- playurl (wbi-signed, anonymous try_look; ladder over header combos) ---
-          params = {"bvid": bvid, "cid": str(cid), "fnval": "4048", "try_look": "1", **dm_params()}
-          params["wts"] = str(round(time.time()))
-          params = {k: "".join(c for c in str(v) if c not in "!'()*") for k, v in sorted(params.items())}
-          query = urllib.parse.urlencode(params)
-          w_rid = hashlib.md5(f"{query}{mixin_key}".encode()).hexdigest()
-          play = ladder("playurl", f"https://api.bilibili.com/x/player/wbi/playurl?{query}&w_rid={w_rid}",
-                        [H_UA_R, H_UA_B, H_UA])
+          # --- playurl: SESSDATA (login, prefer qn=80) -> anonymous try_look fallback ---
+          def playurl_get(qn, try_look, combos):
+              params = {"bvid": bvid, "cid": str(cid), "fnval": "4048", "qn": str(qn), **dm_params()}
+              if try_look:
+                  params["try_look"] = "1"
+              params["wts"] = str(round(time.time()))
+              params = {k: "".join(c for c in str(v) if c not in "!'()*") for k, v in sorted(params.items())}
+              query = urllib.parse.urlencode(params)
+              w_rid = hashlib.md5(f"{query}{mixin_key}".encode()).hexdigest()
+              return ladder("playurl",
+                            f"https://api.bilibili.com/x/player/wbi/playurl?{query}&w_rid={w_rid}",
+                            combos, fatal=False, quiet=True)
+
+          play = playurl_get(80, False, [H_UA_SESS]) if sessdata else None
+          tier = "login" if play is not None else "anonymous"
+          if play is None:
+              play = playurl_get(0, True, [H_UA_R, H_UA_B, H_UA])
+          if play is None:
+              raise SystemExit("ERR playurl: login and anonymous attempts failed")
           dash = ((play.get("data") or {}).get("dash") or {})
+
+          def select_video(video_streams, duration_sec, login):
+              """Pick a dash video stream within the ~2.5 GB size budget.
+
+              Pure helper: unit-tested against fake dash responses in tests/.
+              """
+              MAX_VIDEO_BYTES = int(2.5 * 1024 ** 3)
+              LONG_VIDEO_SEC = 3600
+              HIGH_BITRATE_BPS = 6_000_000
+
+              streams = [s for s in (video_streams or []) if int(s.get("bandwidth") or 0) > 0]
+              if not streams:
+                  return None
+              dur = max(0.0, float(duration_sec or 0))
+              tier_ = "login" if login else "anonymous"
+
+              def est(s):
+                  return int(s["bandwidth"]) * dur / 8.0
+
+              def too_big(s):
+                  return (est(s) > MAX_VIDEO_BYTES or
+                          (dur > LONG_VIDEO_SEC and int(s["bandwidth"]) > HIGH_BITRATE_BPS))
+
+              def is_1080(s):
+                  sid = int(s.get("id") or 0)
+                  width = int(s.get("width") or 0)
+                  return sid == 80 or (1900 <= width < 2560)
+
+              def is_720(s):
+                  sid = int(s.get("id") or 0)
+                  width = int(s.get("width") or 0)
+                  return sid in (64, 74) or (1280 <= width < 1900)
+
+              def result(s, qn, downgraded):
+                  return {"stream": s, "qn": qn, "tier": tier_,
+                          "est_bytes": int(est(s)), "downgraded": downgraded}
+
+              ranked = sorted(streams, key=lambda s: int(s["bandwidth"]), reverse=True)
+              if tier_ == "login":
+                  hi = [s for s in ranked if is_1080(s)]
+                  if hi:
+                      pick = next((s for s in hi if not too_big(s)), None)
+                      if pick is not None:
+                          return result(pick, 80, False)
+                      low = [s for s in ranked if is_720(s)]
+                      if low:
+                          pick = next((s for s in low if not too_big(s)), low[-1])
+                          return result(pick, 64, True)
+                      # No 720P in this response; caller re-queries with qn=64.
+                      return {"stream": None, "qn": 64, "tier": tier_,
+                              "est_bytes": 0, "downgraded": True, "need_requery": True}
+              pick = next((s for s in ranked if not too_big(s)), ranked[-1])
+              return result(pick, int(pick.get("id") or 0), False)
+
+          MIRROR_HOSTS = ["upos-sz-mirrorcoso1.bilivideo.com", "upos-sz-mirrorali.bilivideo.com",
+                          "upos-sz-mirror08c.bilivideo.com"]
+
+          # --- video: select stream, download m4s into RUNNER_TEMP, verify with ffprobe ---
+          sel = select_video(dash.get("video"), pg.get("duration"), tier == "login")
+          if sel is None:
+              raise SystemExit("ERR playurl returned no usable dash video")
+          if sel.get("need_requery"):
+              play64 = playurl_get(64, False, [H_UA_SESS]) if sessdata else None
+              if play64 is not None:
+                  dash64 = ((play64.get("data") or {}).get("dash") or {})
+                  sel = select_video(dash64.get("video"), pg.get("duration"), True)
+              if sel is None or sel.get("need_requery"):
+                  raise SystemExit("ERR qn64 re-query returned no usable dash video")
+          vstream = sel["stream"]
+          video_path = os.path.join(os.environ.get("RUNNER_TEMP", "."),
+                                    "bili-video-qn%d.m4s" % sel["qn"])
+          vp = urllib.parse.urlparse(vstream["base_url"])
+          vpath_q = vp.path + (("?" + vp.query) if vp.query else "")
+          vhosts = [vp.netloc] + [urllib.parse.urlparse(b).netloc for b in (vstream.get("backup_url") or [])]
+          vseen = set()
+          vcands = []
+          for h in vhosts + MIRROR_HOSTS:
+              if h and h not in vseen:
+                  vseen.add(h)
+                  vcands.append(f"https://{h}{vpath_q}")
+          video_bytes = 0
+          for cand in vcands:
+              try:
+                  req = urllib.request.Request(cand, headers={"User-Agent": UA,
+                                                              "Referer": "https://www.bilibili.com/",
+                                                              "Cookie": f"buvid3={b3}"})
+                  with urllib.request.urlopen(req, timeout=1800) as resp, open(video_path, "wb") as fh:
+                      total = 0
+                      while True:
+                          chunk = resp.read(1 << 20)
+                          if not chunk:
+                              break
+                          fh.write(chunk)
+                          total += len(chunk)
+                  if total >= 1 << 20:
+                      video_bytes = total
+                      break
+              except Exception:
+                  continue
+          if not video_bytes:
+              try:
+                  os.remove(video_path)
+              except OSError:
+                  pass
+              raise SystemExit("ERR video stream download failed")
+          try:
+              probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                      "-of", "csv=p=0", video_path],
+                                     capture_output=True, text=True, timeout=120)
+              if probe.returncode != 0 or not probe.stdout.strip():
+                  raise SystemExit("ERR video ffprobe failed")
+          except SystemExit:
+              raise
+          except Exception:
+              raise SystemExit("ERR video ffprobe failed")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"BILI_VIDEO_FILE={video_path}\n")
+              fh.write(f"BILI_VIDEO_QN={sel['qn']}\n")
+              fh.write(f"BILI_VIDEO_TIER={sel['tier']}\n")
+          print(f"OK video qn={sel['qn']} tier={sel['tier']} bytes={video_bytes}")
+
           audios = dash.get("audio") or []
           if not audios:
               raise SystemExit("ERR playurl returned no dash audio")
           low_streams = sorted(audios, key=lambda a: a["id"])
-          MIRROR_HOSTS = ["upos-sz-mirrorcoso1.bilivideo.com", "upos-sz-mirrorali.bilivideo.com",
-                          "upos-sz-mirror08c.bilivideo.com"]
           last_err = None
           for stream in low_streams:
               p = urllib.parse.urlparse(stream["base_url"])

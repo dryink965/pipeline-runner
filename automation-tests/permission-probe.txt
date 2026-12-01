@@ -1,3 +1,0 @@
-automation-permission-probe
-phase=update-verified
-run=6b0e50c681c48191a42c78576425438a

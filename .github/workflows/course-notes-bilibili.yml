@@ -721,14 +721,18 @@ jobs:
         id: frames
         if: ${{ steps.stage0.outcome == 'success' && inputs.bilibili_url != '' }}
         env:
-          # Reuse the existing LLM secret family; nothing is echoed. The script
-          # reads VLM_API_KEY -> ZHIPU_API_KEY -> LLM_API_KEY and skips (never
-          # fails) when none is configured.
+          # Reuse the existing LLM secret family; nothing is echoed.
+          # Do NOT default the base/model here: a non-empty VLM_API_BASE_URL
+          # would pin every request to Zhipu even when the only key on hand is
+          # the chat model's (DeepSeek) — that mismatch is a guaranteed 401 and
+          # the pipeline used to swallow it silently. Leave them empty so
+          # resolve_vlm_config() can follow the key's own provider.
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_API_BASE_URL: ${{ secrets.LLM_API_BASE_URL }}
           ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
           VLM_API_KEY: ${{ secrets.VLM_API_KEY }}
-          VLM_API_BASE_URL: ${{ vars.VLM_API_BASE_URL || 'https://open.bigmodel.cn/api/paas/v4' }}
-          VLM_MODEL: ${{ vars.VLM_MODEL || 'glm-4v-flash' }}
+          VLM_API_BASE_URL: ${{ vars.VLM_API_BASE_URL }}
+          VLM_MODEL: ${{ vars.VLM_MODEL }}
         run: |
           set +e
           python3 runner-self/scripts/frames_pipeline.py \

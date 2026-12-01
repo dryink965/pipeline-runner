@@ -40,9 +40,16 @@ class FramesWorkflowTests(unittest.TestCase):
         step = self.by_name["Extract key frames and VLM captions (bilibili video)"]
         env = step["env"]
         self.assertEqual(env["LLM_API_KEY"], "${{ secrets.LLM_API_KEY }}")
+        # 聊天模型的 base 也要传：脚本靠它判断 key 属于哪家、该配哪个端点。
+        self.assertEqual(env["LLM_API_BASE_URL"], "${{ secrets.LLM_API_BASE_URL }}")
         self.assertIn("ZHIPU_API_KEY", env)
-        self.assertIn("open.bigmodel.cn", env["VLM_API_BASE_URL"])
-        self.assertIn("glm", env["VLM_MODEL"])
+        # base/model 不能在这里兜底成智谱。手上唯一的 key 是 DeepSeek 聊天 key
+        # 时，钉死智谱端点 = 必然 401 = 静默无图（2026-12-01 的实际状态）。
+        # 留空交给 resolve_vlm_config() 跟着 key 的来源走。
+        self.assertEqual(env["VLM_API_BASE_URL"], "${{ vars.VLM_API_BASE_URL }}")
+        self.assertEqual(env["VLM_MODEL"], "${{ vars.VLM_MODEL }}")
+        self.assertNotIn("bigmodel", str(env))
+        self.assertNotIn("glm-4v", str(env))
         # The key must never be printed by the step itself.
         self.assertNotIn("echo $LLM_API_KEY", step["run"])
         self.assertNotIn("echo ${LLM_API_KEY}", step["run"])

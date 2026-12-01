@@ -50,6 +50,11 @@ FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
 
 DEFAULT_VLM_BASE = "https://open.bigmodel.cn/api/paas/v4"
 DEFAULT_VLM_MODEL = "glm-4v-flash"
+# 取 key 的回退链末位是聊天模型的 key（本项目是 DeepSeek）。它跟智谱端点
+# 不匹配，硬打过去必然 401，而 VLM 失败又是「跳过不报错」，于是静默无图。
+DEFAULT_CHAT_BASE = "https://api.deepseek.com"
+DEFAULT_DEEPSEEK_VLM_MODEL = "deepseek-flash"
+CHAT_KEY_ENVS = ("LLM_API_KEY", "OPENAI_API_KEY")
 DEFAULT_MAX_FRAMES = 30
 DEFAULT_MAX_BYTES = 300 * 1024
 DEFAULT_PER_INTERVAL = 3
@@ -754,7 +759,12 @@ def run_pipeline(
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         return done("skipped", "ffmpeg_missing")
     if client is None:
+        log(
+            "frames: WARN vlm unavailable — 未配置 VLM_API_KEY/ZHIPU_API_KEY/LLM_API_KEY；"
+            "本次不抽图，讲义将不含插图"
+        )
         return done("skipped", "vlm_key_missing")
+    log("frames: vlm model=%s base=%s" % (client.model, client.base_url))
 
     cues = collect_srt_cues(srt_dir)
     if not cues:
@@ -813,6 +823,7 @@ def run_pipeline(
     selected: List[dict] = []
     sheets = 0
     vlm_failures = 0
+    last_vlm_error = ""
     for offset in range(0, len(raw_frames), capacity):
         batch = raw_frames[offset : offset + capacity]
         sheet_path = sheets_dir / ("sheet-%03d.jpg" % (offset // capacity + 1))
@@ -830,8 +841,9 @@ def run_pipeline(
         ]
         try:
             items = client.judge_sheet(sheet_path, build_sheet_prompt(cells, cols, rows))
-        except VlmError:
+        except VlmError as exc:
             vlm_failures += 1
+            last_vlm_error = str(exc)[:200]
             continue
         for position, item in enumerate(batch):
             verdict = next((v for v in items if _as_int(v.get("id"), -1) == position + 1), None)
@@ -853,7 +865,16 @@ def run_pipeline(
             )
 
     if sheets and vlm_failures >= sheets:
+        log(
+            "frames: WARN every VLM sheet failed (%d/%d) — last error: %s"
+            % (vlm_failures, sheets, last_vlm_error or "unknown")
+        )
         return done("skipped", "vlm_failed", raw_frames=len(raw_frames), sheets=sheets)
+    if vlm_failures:
+        log(
+            "frames: WARN %d/%d VLM sheets failed; keeping the rest (last error: %s)"
+            % (vlm_failures, sheets, last_vlm_error or "unknown")
+        )
     if not selected:
         return done("skipped", "no_selected_frames", raw_frames=len(raw_frames), sheets=sheets)
 
@@ -923,20 +944,45 @@ def run_pipeline(
 # CLI
 # ---------------------------------------------------------------------------
 
-def _resolve_vlm_key() -> Optional[str]:
-    for name in ("VLM_API_KEY", "ZHIPU_API_KEY", "LLM_API_KEY"):
+def _resolve_vlm_credentials() -> Tuple[Optional[str], str]:
+    """(key, 来源环境变量名)。来源决定这个 key 该配哪家的 base。"""
+    for name in ("VLM_API_KEY", "ZHIPU_API_KEY") + CHAT_KEY_ENVS:
         value = (os.environ.get(name) or "").strip()
         if value:
-            return value
-    return None
+            return value, name
+    return None, ""
+
+
+def _resolve_vlm_key() -> Optional[str]:
+    return _resolve_vlm_credentials()[0]
+
+
+def resolve_vlm_config() -> Tuple[Optional[str], str, str]:
+    """(key, base_url, model)：显式配置优先，否则跟着 key 的来源走。
+
+    2026-12-01：原实现只回退 key、不回退 base。回退链末位是 LLM_API_KEY
+    （本项目的 DeepSeek 聊天 key），base 却写死智谱 open.bigmodel.cn —— 拿
+    DeepSeek 的 key 去打智谱端点必然 401，而 VLM 失败在流水线里是「跳过且
+    不报错」，结果是一张图都不产、日志里也看不出来。现在 key 来自聊天模型
+    时，base 跟随 LLM_API_BASE_URL、模型默认 deepseek-flash（DeepSeek 的
+    视觉档，单图最多 384 tokens，比再申请一个账号便宜）。
+    """
+    key, source = _resolve_vlm_credentials()
+    base = (os.environ.get("VLM_API_BASE_URL") or "").strip()
+    model = (os.environ.get("VLM_MODEL") or "").strip()
+    if not base:
+        if source in CHAT_KEY_ENVS:
+            base = (os.environ.get("LLM_API_BASE_URL") or DEFAULT_CHAT_BASE).strip()
+            model = model or DEFAULT_DEEPSEEK_VLM_MODEL
+        else:
+            base = DEFAULT_VLM_BASE
+    return key, base, model or DEFAULT_VLM_MODEL
 
 
 def build_client() -> Optional[VlmClient]:
-    key = _resolve_vlm_key()
+    key, base, model = resolve_vlm_config()
     if not key:
         return None
-    base = (os.environ.get("VLM_API_BASE_URL") or DEFAULT_VLM_BASE).strip()
-    model = (os.environ.get("VLM_MODEL") or DEFAULT_VLM_MODEL).strip()
     return VlmClient(api_key=key, base_url=base, model=model)
 
 

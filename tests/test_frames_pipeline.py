@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,6 +112,48 @@ class NamingTests(unittest.TestCase):
     def test_frame_filename_is_ordered_and_semantic(self):
         self.assertEqual(fp.frame_filename(3, "曲率定义"), "fig-03-曲率定义.jpg")
         self.assertEqual(fp.frame_filename(1, "!!!"), "fig-01-frame.jpg")
+
+
+class VlmProviderResolutionTests(unittest.TestCase):
+    """key 属于谁，base 就得跟着谁；否则拿 A 家的 key 打 B 家的端点必然 401。
+
+    2026-12-01：回退链末位是 LLM_API_KEY（DeepSeek 的聊天 key），base 写死
+    智谱，于是块9 会「有 key、认证失败、静默跳过、一张图不产」。
+    """
+
+    def _env(self, **kv):
+        return mock.patch.dict(os.environ, kv, clear=True)
+
+    def test_chat_key_follows_chat_provider(self):
+        with self._env(LLM_API_KEY="sk-deepseek", LLM_API_BASE_URL="https://api.deepseek.com"):
+            key, base, model = fp.resolve_vlm_config()
+        self.assertEqual(key, "sk-deepseek")
+        self.assertEqual(base, "https://api.deepseek.com")
+        self.assertEqual(model, "deepseek-flash")
+        self.assertNotIn("bigmodel", base, "绝不能把聊天 key 打到智谱端点")
+
+    def test_explicit_vlm_key_keeps_zhipu_defaults(self):
+        with self._env(VLM_API_KEY="zhipu-key"):
+            key, base, model = fp.resolve_vlm_config()
+        self.assertEqual(key, "zhipu-key")
+        self.assertEqual(base, fp.DEFAULT_VLM_BASE)
+        self.assertEqual(model, fp.DEFAULT_VLM_MODEL)
+
+    def test_explicit_base_and_model_win(self):
+        with self._env(
+            LLM_API_KEY="sk-x",
+            LLM_API_BASE_URL="https://api.deepseek.com",
+            VLM_API_BASE_URL="https://example.test/v1",
+            VLM_MODEL="some-vl",
+        ):
+            _, base, model = fp.resolve_vlm_config()
+        self.assertEqual(base, "https://example.test/v1")
+        self.assertEqual(model, "some-vl")
+
+    def test_no_key_builds_no_client(self):
+        with self._env():
+            self.assertIsNone(fp.build_client())
+            self.assertIsNone(fp._resolve_vlm_key())
 
 
 class CropAndVlmParsingTests(unittest.TestCase):

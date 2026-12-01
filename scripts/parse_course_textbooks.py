@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from importlib.metadata import PackageNotFoundError, version
 import json
 import os
 import shutil
@@ -18,6 +19,13 @@ from pypdf import PdfReader, PdfWriter
 MAX_PAGES_PER_VOLUME = 200
 MAX_BOOK_BYTES = 90 * 1024 * 1024
 DAILY_PAGE_BUDGET = 2000
+
+
+def mineru_package_version() -> str:
+    try:
+        return version("mineru")
+    except PackageNotFoundError:
+        return "unknown"
 
 
 def now_iso() -> str:
@@ -158,7 +166,7 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
     manifest["original_page_count"] = page_count
     manifest["original_retained"] = True
     manifest["mineru"] = {
-        "status": "running", "model_version": "basic-local",
+        "status": "running", "model_version": "basic-local", "package_version": mineru_package_version(), "parser_version": "course-local-basic-v1",
         "attempt_id": attempt_id, "started_at": now_iso(),
         "page_count": page_count, "max_pages_per_volume": MAX_PAGES_PER_VOLUME,
         "volumes": [],
@@ -229,7 +237,7 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
         if expected_start != page_count + 1:
             raise RuntimeError("Parsed volumes do not cover the complete source page range")
         manifest["mineru"] = {
-            "status": "completed", "model_version": "basic-local",
+            "status": "completed", "model_version": "basic-local", "package_version": mineru_package_version(), "parser_version": "course-local-basic-v1",
             "attempt_id": attempt_id, "processed_at": now_iso(),
             "page_count": page_count, "max_pages_per_volume": MAX_PAGES_PER_VOLUME,
             "volumes": parsed_records,
@@ -245,7 +253,7 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
     except Exception as exc:
         manifest["mineru"] = {
             **manifest.get("mineru", {}),
-            "status": "failed", "failed_at": now_iso(),
+            "status": "failed", "failed_at": now_iso(), "package_version": mineru_package_version(), "parser_version": "course-local-basic-v1",
             "error_type": type(exc).__name__, "error": str(exc)[:2000],
         }
         atomic_json(manifest_path, manifest)

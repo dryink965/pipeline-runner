@@ -134,6 +134,52 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-build.txt
 
+      - name: Repair broken math delimiters (automated)
+        env:
+          RUNNER_PAT: ${{ secrets.RUNNER_PAT }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          BOOK_DIR="books/${BOOK_ID:-book-20261129154521}"
+          python scripts/repair_math_delimiters.py \
+            --book-dir "$BOOK_DIR" --apply \
+            --report "${RUNNER_TEMP}/repair_report.json"
+
+          REPAIRED=$(python - "${RUNNER_TEMP}/repair_report.json" <<'PY'
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(len(report.get("files_changed") or []))
+          print("remaining=%d" % len(report.get("remaining") or []), file=sys.stderr)
+          PY
+          )
+          echo "files repaired: ${REPAIRED}"
+          if [ "${REPAIRED}" = "0" ]; then
+            echo "No delimiter repair needed."
+            exit 0
+          fi
+
+          # 主题译文由 ChatGPT 产出，这里只补回丢失的反斜杠，不改任何正文。
+          # 修复必须先落盘成独立提交：后面的提交步骤会 reset 到最新分支再合并
+          # PDF 与 manifest，只有已进分支的修复才不会被 reset 丢弃。
+          git config user.name "translation-runner[bot]"
+          git config user.email "translation-runner[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${RUNNER_PAT}@github.com/dryink965/textbook-translation-automation.git"
+          git add "${BOOK_DIR}/translated"
+          if git commit -m "Repair broken math delimiters in translated chapters (automated)"; then
+            for attempt in 1 2 3; do
+              if git push origin HEAD:book-inbox; then
+                echo "Repair commit published."
+                exit 0
+              fi
+              git fetch origin book-inbox
+              git rebase origin/book-inbox || { git rebase --abort || true; break; }
+            done
+            echo "::warning::Repair commit not published; this build uses the locally repaired files."
+          else
+            echo "Nothing to commit after repair."
+          fi
+
       - name: Build and validate PDF (full output kept out of the public log)
         run: |
           code=0

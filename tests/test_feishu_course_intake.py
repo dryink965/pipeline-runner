@@ -372,5 +372,179 @@ class CourseIntakeTests(unittest.TestCase):
                 module.save_board_image(fs, pending, "", root)
 
 
+    def test_multi_part_question_lists_all_parts_with_duration(self):
+        pages = [
+            {"page": 1, "part": "Part Alpha", "duration": 125},
+            {"page": 2, "part": "Part Beta", "duration": 3725},
+        ]
+        prompt = module.parts_question_text(pages)
+        self.assertIn("P1 Part Alpha（2:05）", prompt)
+        self.assertIn("P2 Part Beta（1:02:05）", prompt)
+        self.assertIn("1,3-5", prompt)
+        self.assertIn("全部", prompt)
+
+    def test_part_selection_parses_ranges_all_and_single(self):
+        pages = [{"page": n, "part": f"Part {n}", "duration": 1} for n in (1, 2, 3, 4, 5)]
+        self.assertEqual(
+            [p["page"] for p in module.parse_part_selection("1,3-5", pages)],
+            [1, 3, 4, 5],
+        )
+        self.assertEqual(
+            [p["page"] for p in module.parse_part_selection("全部", pages)],
+            [1, 2, 3, 4, 5],
+        )
+        self.assertEqual(
+            [p["page"] for p in module.parse_part_selection(" 2 ", pages)], [2]
+        )
+        self.assertEqual(
+            [p["page"] for p in module.parse_part_selection("5,1-2", pages)], [1, 2, 5]
+        )
+        self.assertIsNone(module.parse_part_selection("没有这个P", pages))
+        self.assertIsNone(module.parse_part_selection("9", pages))
+
+    def test_part_selection_is_skipped_for_explicit_page_and_single_part(self):
+        url = "https://www.bilibili.com/video/BVTEST000001"
+        single = [{"page": 1, "part": "Part One", "duration": 60}]
+        multi = single + [{"page": 2, "part": "Part Two", "duration": 60}]
+        self.assertFalse(module.needs_part_selection(1, multi))
+        self.assertTrue(module.needs_part_selection(None, multi))
+        explicit = module.make_bilibili_pending(url + "?p=1", "m1", multi, 1)
+        self.assertEqual(explicit["stage"], "q1")
+        self.assertEqual(explicit["bilibili_url"], url + "?p=1")
+        only_one = module.make_bilibili_pending(url, "m2", single, None)
+        self.assertEqual(only_one["stage"], "q1")
+        asked = module.make_bilibili_pending(url, "m3", multi, None)
+        self.assertEqual(asked["stage"], "parts")
+        self.assertEqual(len(asked["parts"]), 2)
+
+    def test_parse_bilibili_link_extracts_bvid_and_page(self):
+        self.assertEqual(
+            module.parse_bilibili_link(
+                "https://www.bilibili.com/video/BVTEST000001?p=3&spm_id_from=x"
+            ),
+            ("BVTEST000001", 3),
+        )
+        self.assertEqual(
+            module.parse_bilibili_link("https://www.bilibili.com/video/BVTEST000001"),
+            ("BVTEST000001", None),
+        )
+        bvid, page = module.parse_bilibili_link("https://b23.tv/abc123")
+        self.assertIsNone(bvid)
+        self.assertIsNone(page)
+
+    def test_with_page_param_pins_selected_part(self):
+        url = "https://www.bilibili.com/video/BVTEST000001?spm_id_from=x"
+        self.assertEqual(
+            module.with_page_param(url, 4),
+            "https://www.bilibili.com/video/BVTEST000001?spm_id_from=x&p=4",
+        )
+        self.assertEqual(
+            module.with_page_param(url + "&p=2", 5),
+            "https://www.bilibili.com/video/BVTEST000001?spm_id_from=x&p=5",
+        )
+
+    def test_fetch_bilibili_pages_parses_view_api_and_tolerates_failure(self):
+        class FakeResponse:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        original = module.urllib.request.urlopen
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["timeout"] = timeout
+            return FakeResponse({
+                "code": 0,
+                "data": {"pages": [
+                    {"page": 1, "part": "Part One", "duration": 90},
+                    {"page": 2, "part": "Part Two", "duration": 61},
+                ]},
+            })
+
+        module.urllib.request.urlopen = fake_urlopen
+        try:
+            pages = module.fetch_bilibili_pages("BVTEST000001")
+        finally:
+            module.urllib.request.urlopen = original
+        self.assertEqual([p["page"] for p in pages], [1, 2])
+        self.assertEqual(pages[1]["duration"], 61)
+        self.assertIn("bvid=BVTEST000001", captured["url"])
+
+        def boom(req, timeout=None):
+            raise OSError("network down")
+
+        module.urllib.request.urlopen = boom
+        try:
+            self.assertEqual(module.fetch_bilibili_pages("BVTEST000001"), [])
+        finally:
+            module.urllib.request.urlopen = original
+
+    def test_new_bilibili_link_overrides_pending_part_selection(self):
+        # The link branch runs before the parts branch, so a fresh link replaces
+        # any pending stage (including 'parts'), just like the legacy q1/q2 flow.
+        old_pending = {
+            "stage": "parts",
+            "kind": "bilibili",
+            "bilibili_url": "https://www.bilibili.com/video/BVOLD000001",
+            "parts": [{"page": 1, "part": "Old Part", "duration": 1}],
+            "selected_pages": [{"page": 1, "part": "Old Part", "duration": 1}],
+        }
+        text = "再看这个 https://www.bilibili.com/video/BVNEW0000001?p=2"
+        url = module.find_bilibili_url(text)
+        self.assertIsNotNone(url)
+        bvid, explicit_page = module.parse_bilibili_link(url)
+        new_pending = module.make_bilibili_pending(url, "new-msg", [], explicit_page)
+        self.assertNotEqual(new_pending["source_message_id"], old_pending.get("source_message_id"))
+        self.assertNotIn("selected_pages", new_pending)
+        self.assertNotIn("parts", new_pending)
+        self.assertEqual(new_pending["stage"], "q1")
+        self.assertEqual((bvid, explicit_page), ("BVNEW0000001", 2))
+
+    def test_multi_part_dispatch_pins_page_and_uses_part_title(self):
+        calls = []
+        original = module.github_api
+
+        def fake_github_api(method, path, token, payload=None):
+            calls.append(payload)
+            return 204, {}
+
+        module.github_api = fake_github_api
+        try:
+            result = module.dispatch_selected_parts(
+                "test-token",
+                {
+                    "kind": "bilibili",
+                    "course": "课程A",
+                    "lecture": "#",
+                    "bilibili_url": "https://www.bilibili.com/video/BVTEST000001",
+                },
+                [
+                    {"page": 1, "part": "Part One", "duration": 1},
+                    {"page": 3, "part": "Part Three", "duration": 1},
+                ],
+            )
+        finally:
+            module.github_api = original
+
+        self.assertEqual(result, (2, 0))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("p=1", calls[0]["inputs"]["bilibili_url"])
+        self.assertIn("p=3", calls[1]["inputs"]["bilibili_url"])
+        self.assertEqual(calls[0]["inputs"]["lecture"], "Part One")
+        self.assertEqual(calls[1]["inputs"]["lecture"], "Part Three")
+        self.assertEqual(calls[0]["inputs"]["course"], "课程A")
+        self.assertEqual(calls[1]["inputs"]["course"], "课程A")
+
+
 if __name__ == "__main__":
     unittest.main()

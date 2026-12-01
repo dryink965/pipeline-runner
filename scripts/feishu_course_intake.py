@@ -6,7 +6,7 @@ in the same p2p chat. This lane claims:
   - text messages containing Bilibili links (www.bilibili.com / b23.tv)
   - audio/video file messages (mp3/m4a/aac/wav/flac/ogg/opus/mp4/mov/mkv/webm)
   - image messages, assigned to a course/lecture and stored under inbox/.../board/
-  - course reference PDFs prefixed with 课程_ or course_, stored under books/<book-id>/
+  - course reference PDFs prefixed with 课程_ or course_, archived immutably under books/<book-id>/ and indexed by course + semester
 
 Interaction protocol:
   - recordings/Bilibili: course + lecture, then one lecture title
@@ -473,6 +473,132 @@ def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
     return True, ""
 
 
+def parse_course_semester(text: str) -> tuple[str, str] | None:
+    """Parse the required '课程名 学期' answer for a course reference book."""
+    value = str(text or "").strip()
+    parts = [part.strip() for part in value.split("|", 1)] if "|" in value else value.split(maxsplit=1)
+    if len(parts) != 2:
+        return None
+    course, semester = (part.strip() for part in parts)
+    if not course or not semester:
+        return None
+    combined = course + semester
+    if "/" in combined or chr(92) in combined or any(ord(char) < 32 for char in combined):
+        return None
+    if course in {".", ".."} or semester in {".", ".."}:
+        return None
+    return course, semester
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
+    temporary.replace(path)
+
+
+def archive_course_book(
+    fs: Feishu, pending: dict, inbox_root: Path, course: str, semester: str
+) -> dict:
+    """Archive an immutable course book and link it into a course-semester catalogue."""
+    file_name = str(pending.get("file_name") or "course-book.pdf")
+    file_key = str(pending.get("file_key") or "")
+    message_id = str(pending.get("file_message_id") or "")
+    if not file_key or not message_id:
+        raise ValueError("课程教材消息缺少 file_key 或 message_id")
+    payload = fs.download_resource(message_id, file_key, "file")
+    if not payload.startswith(b"%PDF-"):
+        raise RuntimeError("下载内容不是有效 PDF")
+    # Leave margin below GitHub's 100 MiB single-file hard limit.
+    if len(payload) > 90 * 1024 * 1024:
+        raise RuntimeError("课程教材超过 90 MiB 安全上限；请压缩 PDF 或改用经确认的对象存储入口")
+    digest = hashlib.sha256(payload).hexdigest()
+    book_id = "book-" + digest[:20]
+    book_dir = inbox_root / "books" / book_id
+    original = book_dir / "original.pdf"
+    manifest_path = book_dir / "manifest.json"
+    title = Path(file_name).stem.strip() or book_id
+
+    if original.exists():
+        existing_digest = hashlib.sha256(original.read_bytes()).hexdigest()
+        if existing_digest != digest:
+            raise RuntimeError(f"教材 ID 冲突，拒绝覆盖原件：{book_id}")
+    else:
+        original.parent.mkdir(parents=True, exist_ok=True)
+        temporary_original = original.with_name("original.pdf.tmp")
+        temporary_original.write_bytes(payload)
+        temporary_original.replace(original)
+
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("original_sha256") != digest:
+            raise RuntimeError(f"现有 manifest 与原件 SHA-256 不一致，拒绝修改：{book_id}")
+    else:
+        manifest = {
+            "schema_version": 1,
+            "book_id": book_id,
+            "title": title,
+            "source_file_name": file_name,
+            "original_file": f"books/{book_id}/original.pdf",
+            "original_file_size_bytes": len(payload),
+            "original_sha256": digest,
+            "original_retained": True,
+            "created_at": now_iso(),
+            "mineru": {"status": "pending_local", "model_version": "basic-local", "volumes": []},
+            "quality_check": {"status": "not_started"},
+            "associations": [],
+        }
+
+    course_slug = sanitize_slug(course).lower()
+    semester_slug = sanitize_slug(semester).lower()
+    if not course_slug or not semester_slug:
+        raise ValueError("课程名或学期无法转换为有效目录标识")
+    association = {
+        "course": course,
+        "course_slug": course_slug,
+        "semester": semester,
+        "semester_slug": semester_slug,
+    }
+    associations = manifest.setdefault("associations", [])
+    if not any(
+        item.get("course_slug") == course_slug and item.get("semester_slug") == semester_slug
+        for item in associations
+    ):
+        associations.append(association)
+    manifest["updated_at"] = now_iso()
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
+
+    semester_dir = inbox_root / "courses" / course_slug / semester_slug
+    catalogue_path = semester_dir / "manifest.json"
+    catalogue_path.parent.mkdir(parents=True, exist_ok=True)
+    if catalogue_path.exists():
+        catalogue = json.loads(catalogue_path.read_text(encoding="utf-8"))
+        if catalogue.get("course_slug") != course_slug or catalogue.get("semester_slug") != semester_slug:
+            raise RuntimeError("课程学期索引与目录标识冲突，拒绝覆盖")
+    else:
+        catalogue = {
+            "schema_version": 1,
+            "course": course,
+            "course_slug": course_slug,
+            "semester": semester,
+            "semester_slug": semester_slug,
+            "created_at": now_iso(),
+            "books": [],
+        }
+    books = catalogue.setdefault("books", [])
+    if not any(item.get("book_id") == book_id for item in books):
+        books.append({
+            "book_id": book_id,
+            "title": title,
+            "source_file_name": file_name,
+            "original_sha256": digest,
+        })
+    catalogue["updated_at"] = now_iso()
+    write_json_atomic(catalogue_path, catalogue)
+    return {"book_id": book_id, "title": title, "size_bytes": len(payload), "sha256": digest}
+
+
 def is_course_pdf_marker(text: str) -> bool:
     return str(text or "").strip().lower() in {"课程_", "course_"}
 
@@ -645,6 +771,38 @@ def main() -> int:
             if course_pdf_marker:
                 course_pdf_marker = None
                 state_changed = True
+            if pending and pending.get("kind") == "course_book" and pending.get("stage") == "metadata" and text.strip() in {"取消教材", "取消", "cancel"}:
+                pending = None
+                state_changed = True
+                if not dry_run:
+                    fs.reply(message_id, "已取消本次课程教材登记。原 PDF 未下载、未归档；你可以重新发送教材。")
+                continue
+            if pending and pending.get("kind") == "course_book" and pending.get("stage") == "metadata":
+                parsed = parse_course_semester(text)
+                if parsed is None:
+                    if not dry_run:
+                        fs.reply(message_id, "格式未识别。请回复【课程名 | 学期】，例如：微分几何 | 2026-秋季。课程名含空格时请使用竖线分隔。回复“取消教材”可取消本次登记。")
+                    continue
+                course_name, semester_name = parsed
+                inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
+                try:
+                    result = archive_course_book(fs, pending, inbox_root, course_name, semester_name)
+                    pending = None
+                    state_changed = True
+                    log("input: course-semester textbook archived")
+                    if not dry_run:
+                        fs.reply(
+                            message_id,
+                            f"✅ 已归档《{result['title']}》到【{course_name} / {semester_name}】教材库。\n"
+                            f"教材 ID：{result['book_id']}\n"
+                            "原始 PDF 已保留；MinerU 本地解析任务将在归档提交后启动。后续讲次可在 lecture.yaml 中引用这个教材 ID。",
+                        )
+                except Exception as exc:
+                    log(f"course book archive failed: {exc}")
+                    if not dry_run:
+                        fs.reply(message_id, f"⚠️ 课程教材归档失败：{str(exc)[:180]}。原文件不会被覆盖。可重新回复课程名和学期重试。")
+                continue
+
             if pending and pending.get("kind") == "board_image" and pending.get("stage") == "board_batch":
                 if is_board_batch_close(text):
                     inbox_root = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve()
@@ -860,35 +1018,31 @@ def main() -> int:
             if is_course_reference_pdf(file_name, marker_pdf_message):
                 course_pdf_marker = None
                 state_changed = True
-                try:
-                    if not file_key:
-                        raise RuntimeError("飞书文件消息缺少 file_key")
-                    payload = fs.download_resource(message_id, file_key, "file")
-                    if not payload.startswith(b"%PDF-"):
-                        raise RuntimeError("下载内容不是有效 PDF")
-                    if len(payload) > 100 * 1024 * 1024:
-                        raise RuntimeError("课程 PDF 超过 100 MiB 上限")
-                    stem = Path(file_name).stem
-                    candidate = sanitize_slug(stem).lower().replace("_", "-")
-                    if marked_course_pdf:
-                        book_id = "course-book-" + hashlib.sha256(payload).hexdigest()[:12]
-                    elif re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", candidate):
-                        book_id = candidate
-                    else:
-                        book_id = "course-book-" + hashlib.sha256(payload).hexdigest()[:12]
-                    book_dir = Path(os.environ.get("COURSE_INBOX_PATH", "course-inbox")).resolve() / "books" / book_id
-                    target = book_dir / "original.pdf"
-                    if target.exists():
-                        raise FileExistsError(f"课程教材 ID 已存在：{book_id}")
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(payload)
-                    log("input: course reference PDF archived")
+                if pending:
                     if not dry_run:
-                        fs.reply(message_id, f"✅ 课程参考 PDF 已接收，正在写入课程资料库：books/{book_id}/original.pdf")
-                except Exception as exc:
-                    log(f"course PDF archive failed: {exc}")
+                        fs.reply(message_id, "⚠️ 还有一项课程资料正在等待归属确认。请先完成上一项，再发送下一本教材。")
+                    continue
+                if not file_key:
                     if not dry_run:
-                        fs.reply(message_id, f"⚠️ 课程 PDF 归档失败：{str(exc)[:180]}")
+                        fs.reply(message_id, "⚠️ 飞书文件消息缺少 file_key，未下载或归档。")
+                    continue
+                pending = {
+                    "stage": "metadata",
+                    "kind": "course_book",
+                    "file_message_id": message_id,
+                    "file_key": file_key,
+                    "file_name": file_name,
+                    "asked_at": now_iso(),
+                }
+                state_changed = True
+                log("input: course textbook PDF; awaiting course and semester metadata")
+                if not dry_run:
+                    fs.reply(
+                        message_id,
+                        f"✅ 已收到课程教材 PDF《{Path(file_name).name}》。\n"
+                        "请回复【课程名 | 学期】确认它属于哪个课程学期，例如：微分几何 | 2026-秋季。课程名含空格时请使用竖线分隔。回复“取消教材”可取消本次登记。\n"
+                        "原始 PDF 会保存在课程教材库；同一学期可登记多本教材/参考书，之后每讲只需引用教材 ID。",
+                    )
                 continue
             if course_pdf_marker:
                 course_pdf_marker = None

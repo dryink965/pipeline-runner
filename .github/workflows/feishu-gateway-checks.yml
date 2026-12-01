@@ -5,8 +5,10 @@ on:
     branches: [main]
     paths:
       - "scripts/feishu_course_intake.py"
+      - "scripts/parse_course_textbooks.py"
       - "tests/**"
       - ".github/workflows/feishu-inbox.yml"
+      - ".github/workflows/course-textbook-parse.yml"
       - ".github/workflows/feishu-gateway-checks.yml"
 
 permissions:
@@ -20,17 +22,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Compile intake script
-        run: python -m py_compile scripts/feishu_course_intake.py
+      - name: Install test dependencies
+        run: python -m pip install --quiet pyyaml pypdf
+      - name: Compile intake and textbook parser scripts
+        run: python -m py_compile scripts/feishu_course_intake.py scripts/parse_course_textbooks.py
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Validate workflow YAML
         run: |
-          python -m pip install --quiet pyyaml
           python - <<'PY'
           import yaml
           from pathlib import Path
-          for name in (".github/workflows/feishu-inbox.yml", ".github/workflows/feishu-gateway-checks.yml"):
+          for name in (".github/workflows/feishu-inbox.yml", ".github/workflows/feishu-gateway-checks.yml", ".github/workflows/course-textbook-parse.yml"):
               data = yaml.safe_load(Path(name).read_text(encoding="utf-8"))
               assert isinstance(data, dict) and isinstance(data.get("jobs"), dict), name
               print(f"YAML OK: {name}")

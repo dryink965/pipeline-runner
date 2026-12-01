@@ -227,15 +227,15 @@ jobs:
         with:
           repository: dryink965/course-notes-site-v3
           ref: main
-          token: \${{ secrets.SITE_REPO_TOKEN }}
+          token: ${{ secrets.SITE_REPO_TOKEN }}
           path: site-repo
           fetch-depth: 0
 
       - name: Publish validated PDF, source Markdown and MinerU JSON to V3
         if: success() && steps.checkout-site.outcome == 'success'
         env:
-          BOOK_ID: \${{ inputs.book_id || 'current-book' }}
-          BUILD_SCOPE: \${{ inputs.build_scope || 'test' }}
+          BOOK_ID: ${{ inputs.book_id || 'current-book' }}
+          BUILD_SCOPE: ${{ inputs.build_scope || 'test' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -245,7 +245,7 @@ jobs:
           # Rebuild the catalog against the newest site main on every attempt.
           # This avoids overwriting concurrent course or translation updates.
           for attempt in 1 2 3; do
-            echo "Preparing V3 textbook delivery (attempt \${attempt}/3)"
+            echo "Preparing V3 textbook delivery (attempt ${attempt}/3)"
             git -C site-repo fetch origin main
             git -C site-repo reset --hard origin/main
 

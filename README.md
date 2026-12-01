@@ -35,13 +35,15 @@ Recordings and Bilibili URLs collect course/lecture metadata and dispatch `cours
 - `MINERU_API_TOKEN` — remote MinerU parsing for newly received general textbooks.
 - `INBOX_TOKEN` — read/write access to the private `course-notes-inbox` repository.
 - `AGENT_TOKEN` — read/write access to `private-course-notes-agent` for the course production workflow.
+- `SITE_REPO_TOKEN` — access to `course-notes-site-v3` for textbook translation publication.
 - `SITE_TOKEN` — access required by the optional course-notes site publishing step.
 
 Secrets are injected only by GitHub Actions and must never be committed or printed.
 
-## Heartbeat
+## Polling schedules
 
-The intake workflow uses a self-perpetuating `workflow_dispatch` chain rather than cron. Each run dispatches its successor before processing and paces itself to approximately 15 minutes from its creation time. Stop the chain with `rearm=false` or disable the workflow in GitHub Actions.
+- Course intake: `.github/workflows/feishu-inbox.yml` uses its self-perpetuating 15-minute heartbeat. Stop it with `rearm=false` or disable that workflow.
+- Textbook intake: `.github/workflows/feishu-textbook-inbox.yml` uses a cron schedule at minutes 7, 22, 37, and 52 each hour. It safely skips work until `RUNNER_PAT`, Feishu credentials, and `MINERU_API_TOKEN` are configured.
 
 ## Validation
 

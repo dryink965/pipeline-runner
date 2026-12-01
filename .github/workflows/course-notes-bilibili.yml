@@ -1,4 +1,4 @@
-name: Course notes pipeline (Bilibili E2E)
+name: Course media intake and Stage-0 handoff
 
 # Course source intake and Stage-0 transcription only. The private agent repository\n# owns the single canonical lecture-generation workflow, model configuration,\n# PDF validation and website publication; Stage 0 dispatches it after ASR completes.\n#\n# Privacy discipline:
 #   - All verbose step output goes to $RUNNER_TEMP files; only error summary
@@ -60,7 +60,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  bilibili-e2e:
+  course-intake:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:

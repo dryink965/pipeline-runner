@@ -19,15 +19,19 @@ def _embedded_download_script():
     return match.group(1)
 
 
-def _load_select_video():
-    """Compile only the pure select_video helper out of the embedded script."""
+def _load_function(name):
+    """Compile one pure helper out of the embedded download script."""
     tree = ast.parse(_embedded_download_script())
     node = next(n for n in tree.body
-                if isinstance(n, ast.FunctionDef) and n.name == "select_video")
+                if isinstance(n, ast.FunctionDef) and n.name == name)
     module = ast.Module(body=[node], type_ignores=[])
     namespace = {}
-    exec(compile(module, "<select_video>", "exec"), namespace)
-    return namespace["select_video"]
+    exec(compile(module, "<%s>" % name, "exec"), namespace)
+    return namespace[name]
+
+
+def _load_select_video():
+    return _load_function("select_video")
 
 
 def _stream(sid, width, bandwidth):
@@ -79,9 +83,44 @@ class BiliCookieAndLadderContractTests(unittest.TestCase):
         source = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("BILIBILI_SESSDATA: ${{ secrets.BILIBILI_SESSDATA }}", source)
         self.assertIn('re.search(r"(?:^|[\\s])SESSDATA\\s+(\\S+)", txt)', source)
-        self.assertIn('playurl_get(80, False, [H_UA_SESS]) if sessdata else None', source)
-        self.assertIn('playurl_get(0, True, [H_UA_R, H_UA_B, H_UA])', source)
-        self.assertIn('print(f"OK video qn={sel[\'qn\']} tier={sel[\'tier\']} bytes={video_bytes}")', source)
+        # 登录档：1080P 优先，拿不到退 720P。
+        self.assertIn("for qn in (80, 64):", source)
+        self.assertIn("cand = playurl_get(qn, False, [H_UA_SESS])", source)
+        # 匿名档：逐级降清晰度（没有 cookie 时的唯一活路）。
+        self.assertIn("for qn in (64, 32, 16):", source)
+        self.assertIn("cand = playurl_get(qn, True, [H_UA_R, H_UA_B, H_UA])", source)
+        # 最后一档：fnval=16 的 durl 整片。
+        self.assertIn('fnval="16"', source)
+        self.assertIn('print(f"OK video qn={qn} tier={tier_} source={source} bytes=', source)
+        self.assertIn("BILI_VIDEO_SOURCE=", source)
+
+
+class AnonymousNoCredentialFallbackTests(unittest.TestCase):
+    """没有 SESSDATA 时也必须拿到视频（低清晰度），不能空手而归。
+
+    分镜帧只要求能看清板书：480P/360P 够用，而"没有视频"是净损失
+    （frames 阶段直接没有画面可抽）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.usable = staticmethod(_load_function("usable"))
+        cls.select_video = staticmethod(_load_select_video())
+
+    def test_durl_only_payload_counts_as_usable(self):
+        # fnval=16 的整片兜底：没有 dash 也算拿到了东西。
+        self.assertTrue(self.usable({"data": {"durl": [{"url": "https://example.invalid/a.mp4"}]}}))
+        self.assertTrue(self.usable({"data": {"dash": {"audio": [{"id": 30216}]}}}))
+        self.assertTrue(self.usable({"data": {"dash": {"video": [{"id": 32}]}}}))
+        self.assertFalse(self.usable({"data": {}}))
+        self.assertFalse(self.usable(None))
+
+    def test_anonymous_low_tier_is_selected_when_that_is_all_there_is(self):
+        streams = [_stream(16, 640, 400_000)]
+        sel = self.select_video(streams, 1800, False)
+        self.assertEqual(sel["qn"], 16)
+        self.assertEqual(sel["tier"], "anonymous")
+        self.assertIs(sel["stream"], streams[0])
 
 
 if __name__ == "__main__":

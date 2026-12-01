@@ -1,11 +1,12 @@
-name: Feishu intake (runner)
+name: Course materials intake (runner)
 
-# 公开 runner 的「心跳」工作流。GitHub 的 cron schedule 在新仓库上经常整日不触发
-# （platform 已知问题，手动触发正常），因此这里不使用 schedule，改用自续跑链：
-#   每轮开始时先触发下一轮（下一轮排队，轮到它时睡满 15 分钟间隔再干活），然后自己干活。
-# 链条停止方式：在 Actions 页面禁用本工作流，或用 rearm=false 手动触发一次。
-# 本工作流负责飞书统一收件：普通教材 PDF → MinerU；课程 PDF、课程媒体与板书图片 → 独立课程收件箱。
-# 旧 API 初译/审校不在此入口调度；本仓库不保存教材正文或正式译文。
+# Course-only Feishu intake. The legacy textbook-translation intake has been
+# removed; course reference PDFs remain supported by the separate local MinerU
+# workflow because lecture notes may cite course/semester materials.
+#
+# The heartbeat self-dispatches its successor before doing work, then paces
+# itself to a 15-minute interval. Stop it with rearm=false or disable this
+# workflow in GitHub Actions.
 
 on:
   workflow_dispatch:
@@ -40,15 +41,12 @@ jobs:
       FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
       FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
       INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
-      COURSE_LANE_ENABLED: "1"
     steps:
       - name: Remember when this run started
         id: self
         env:
           GH_TOKEN: ${{ secrets.RUNNER_PAT }}
         run: |
-          # 用自身 run_id 精确取 created_at；不要从 runs 列表取——列表首条可能是刚派出的后继，
-          # 锚错会把节奏漂成 30 分钟（2026-11-30 实测）。
           TS=$(gh api "repos/$OWNER_REPO/actions/runs/${{ github.run_id }}" --jq '.created_at')
           echo "started_at=$TS" >> "$GITHUB_OUTPUT"
           echo "this run created at $TS"
@@ -59,7 +57,6 @@ jobs:
           GH_TOKEN: ${{ secrets.RUNNER_PAT }}
           SELF_TS: ${{ steps.self.outputs.started_at }}
         run: |
-          # 补发前先看是否已有比自己更新的 run（超时重试可能双发；重复链条靠这条收敛回一条）。
           ensure_next() {
             NEWER=$(gh api "repos/$OWNER_REPO/actions/workflows/feishu-inbox.yml/runs?per_page=6" \
               --jq --arg t "$SELF_TS" '[.workflow_runs[] | select(.created_at > $t)] | length' 2>/dev/null || echo 0)
@@ -71,7 +68,7 @@ jobs:
           }
           for attempt in 1 2 3; do
             if ensure_next; then
-              echo "next heartbeat ensured on $GITHUB_REF_NAME (it will pace itself to the 15-minute mark)"
+              echo "next heartbeat ensured on $GITHUB_REF_NAME"
               exit 0
             fi
             echo "dispatch attempt ${attempt} failed; retrying in 8s"
@@ -89,8 +86,7 @@ jobs:
           import datetime as dt, os, time
           started = os.environ["SELF_STARTED"]
           t0 = dt.datetime.fromisoformat(started.replace("Z", "+00:00"))
-          due = t0.timestamp() + 15 * 60
-          left = due - time.time()
+          left = t0.timestamp() + 15 * 60 - time.time()
           if left > 0:
               left = min(left, 18 * 60)
               print(f"sleeping {left:.0f}s until the 15-minute mark")
@@ -104,52 +100,12 @@ jobs:
         run: |
           if [ -z "$RUNNER_PAT" ] || [ -z "$FEISHU_APP_ID" ] || [ -z "$FEISHU_APP_SECRET" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::runner secrets are not configured yet; skipping this cycle's work."
+            echo "::notice::runner/Feishu secrets are not configured; skipping this cycle's work."
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check out the private pipeline repo
-        if: steps.preflight.outputs.ready == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: dryink965/textbook-translation-automation
-          ref: book-inbox
-          token: ${{ secrets.RUNNER_PAT }}
-          fetch-depth: 0
-
-      - name: Pull new PDFs from Feishu and parse
-        if: steps.preflight.outputs.ready == 'true'
-        env:
-          MINERU_API_TOKEN: ${{ secrets.MINERU_API_TOKEN }}
-        run: python3 scripts/feishu_inbox.py
-
-      - name: Commit and push results
-        if: steps.preflight.outputs.ready == 'true'
-        run: |
-          set -euo pipefail
-          git config user.name "translation-runner[bot]"
-          git config user.email "translation-runner[bot]@users.noreply.github.com"
-          git add -A books/ incoming/
-          if git diff --cached --quiet; then
-            echo "No new files or results."
-            exit 0
-          fi
-          git commit -m "Feishu intake: parse new textbook PDFs (runner)"
-          for attempt in 1 2 3; do
-            git fetch origin book-inbox
-            if git rebase origin/book-inbox; then
-              if git push origin HEAD:book-inbox; then exit 0; fi
-            else
-              git rebase --abort || true
-            fi
-            echo "Push attempt ${attempt} failed; refreshing and retrying."
-            sleep 10
-          done
-          echo "::error::Could not publish Feishu intake results after 3 attempts."
-          exit 1
-
-      - name: Check out runner repo (course lane script)
+      - name: Check out runner repo (course intake script)
         if: steps.preflight.outputs.ready == 'true'
         uses: actions/checkout@v4
         with:
@@ -162,7 +118,7 @@ jobs:
         run: |
           if [ -z "$INBOX_TOKEN" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::INBOX_TOKEN is missing; textbook intake remains enabled, course lane is skipped."
+            echo "::notice::INBOX_TOKEN is missing; course intake is skipped."
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
@@ -176,7 +132,7 @@ jobs:
           token: ${{ secrets.INBOX_TOKEN }}
           path: course-inbox
 
-      - name: Course-notes Feishu lane (Bilibili, recordings, board images and tagged PDFs)
+      - name: Course-notes Feishu lane (Bilibili, recordings, board images and reference PDFs)
         if: steps.course_preflight.outputs.ready == 'true'
         env:
           COURSE_INBOX_PATH: course-inbox
@@ -227,14 +183,13 @@ jobs:
             else
               git -C course-inbox rebase --abort || true
             fi
-            echo "Course inbox push attempt ${attempt} failed; refreshing."
+            echo "Course inbox push attempt $attempt failed; refreshing."
             sleep 10
           done
           echo "::error::Could not publish course inbox files after 3 attempts."
           exit 1
 
-
-      - name: Dispatch local MinerU for newly archived course books
+      - name: Dispatch local MinerU for newly archived course reference books
         if: steps.course_preflight.outputs.ready == 'true' && steps.commit_course.outputs.book_ids != ''
         env:
           GH_TOKEN: ${{ secrets.RUNNER_PAT }}
@@ -242,6 +197,6 @@ jobs:
         run: |
           set -euo pipefail
           for book_id in $BOOK_IDS; do
-            echo "Dispatching local MinerU parse for $book_id"
+            echo "Dispatching local MinerU parse for course reference book $book_id"
             gh workflow run course-textbook-parse.yml --repo "dryink965/pipeline-runner" --ref main -f "book_id=$book_id"
           done

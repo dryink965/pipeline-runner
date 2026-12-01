@@ -455,7 +455,7 @@ def save_board_images(fs: Feishu, pending: dict, inbox_root: Path) -> list[str]:
 
 
 def dispatch(token: str, pending: dict, title: str) -> tuple[bool, str]:
-    inputs: dict = {"course_name": "", "lecture_title": title}
+    inputs: dict = {"course_name": pending.get("course_name") or pending.get("course", ""), "lecture_title": title}
     if pending["kind"] == "bilibili":
         inputs["bilibili_url"] = pending["bilibili_url"]
     elif pending["kind"] == "recording":

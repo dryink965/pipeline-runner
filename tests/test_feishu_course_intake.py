@@ -204,6 +204,7 @@ class CourseIntakeTests(unittest.TestCase):
         self.assertEqual(token, "test-token")
         self.assertEqual(payload["ref"], "main")
         self.assertEqual(payload["inputs"]["course"], "optimization-theory")
+        self.assertEqual(payload["inputs"]["course_name"], "optimization-theory")
         self.assertEqual(payload["inputs"]["lecture"], "lecture-11")
         self.assertEqual(payload["inputs"]["lecture_title"], "稳定性分析")
         self.assertEqual(payload["inputs"]["feishu_message_id"], "message-123")

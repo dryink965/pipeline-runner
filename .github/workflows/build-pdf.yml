@@ -318,7 +318,10 @@ jobs:
               }
 
             git -C site-repo add translations
-            git -C site-repo diff --cached --check
+            # 行尾空格在书稿 Markdown 里是合法内容（行尾双空格=强制换行、
+            # LaTeX 公式内 "\ "=公式断行），这里只提示、不拦截提交。
+            git -C site-repo diff --cached --check || \
+              echo "::warning::trailing whitespace in published markdown (legitimate Markdown/LaTeX line breaks); ignored"
             if git -C site-repo diff --cached --quiet; then
               echo "V3 already contains this exact source commit and build scope."
               exit 0

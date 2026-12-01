@@ -49,6 +49,11 @@ def safe_extract(zip_path: Path, destination: Path) -> None:
         archive.extractall(destination)
 
 
+def ignore_embedded_pdfs(directory: str, names: list[str]) -> set[str]:
+    """The immutable original PDF is stored once; omit MinerU's per-volume PDF copies."""
+    return {name for name in names if Path(name).suffix.lower() == ".pdf"}
+
+
 def find_result_root(root: Path) -> Path:
     markdown = list(root.rglob("full.md"))
     if not markdown:
@@ -59,7 +64,7 @@ def find_result_root(root: Path) -> Path:
     result_root = selected.parent
     if selected.name != "full.md":
         shutil.copy2(selected, result_root / "full.md")
-    oversized = [path for path in result_root.rglob("*") if path.is_file() and path.stat().st_size > MAX_BOOK_BYTES]
+    oversized = [path for path in result_root.rglob("*") if path.is_file() and path.suffix.lower() != ".pdf" and path.stat().st_size > MAX_BOOK_BYTES]
     if oversized:
         raise RuntimeError(f"MinerU output contains a file larger than 90 MiB: {oversized[0].name}")
     json_files = [path for path in result_root.rglob("*.json") if path.is_file()]
@@ -204,7 +209,7 @@ def parse_book(inbox: Path, book_id: str, retry_failed: bool = False) -> int:
                 result_root = find_result_root(extracted)
                 volume_dir = attempt_root / f"volume_{number:03d}"
                 volume_dir.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(result_root, volume_dir)
+                shutil.copytree(result_root, volume_dir, ignore=ignore_embedded_pdfs)
                 parsed_records.append({
                     "volume": number, "page_start": page_start, "page_end": page_end,
                     "parsed_path": str(volume_dir.relative_to(inbox)),

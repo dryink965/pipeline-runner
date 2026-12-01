@@ -31,6 +31,21 @@ class CourseOnlyRunnerWorkflowTests(unittest.TestCase):
         self.assertNotIn("MINERU_API_TOKEN", source)
         self.assertIn("course-notes-inbox", source)
 
+    def test_course_notes_workflow_delegates_generation_to_private_agent(self):
+        workflow_path = ROOT / ".github" / "workflows" / "course-notes-bilibili.yml"
+        source = workflow_path.read_text(encoding="utf-8")
+        workflow = yaml.safe_load(source)
+
+        self.assertIn("course-notes ingest --profile actions", source)
+        self.assertIn("private agent repo", source)
+        self.assertIn("Stage-0 handoff", source)
+        self.assertNotIn("python -m core.cli generate-lecture", source)
+        self.assertNotIn("LLM_API_BASE_URL: https://open.bigmodel.cn", source)
+        self.assertNotIn("LLM_MODEL: glm-4.7-flash", source)
+        self.assertNotIn("xelatex -interaction", source)
+        self.assertNotIn("publish_site", source)
+        self.assertIn("bilibili-e2e", workflow["jobs"])
+
     def test_course_notes_production_dispatch_contract_remains(self):
         source = (ROOT / "scripts" / "feishu_course_intake.py").read_text(encoding="utf-8")
         self.assertIn('WORKFLOW = "course-notes-bilibili.yml"', source)

@@ -5,7 +5,7 @@ Runs as the course-only intake handler from feishu-inbox.yml. It claims:
   - text messages containing Bilibili links (www.bilibili.com / b23.tv)
   - audio/video file messages (mp3/m4a/aac/wav/flac/ogg/opus/mp4/mov/mkv/webm)
   - image messages, assigned to a course/lecture and stored under inbox/.../board/
-  - course reference PDFs prefixed with 课程_ or course_, archived immutably under books/<book-id>/ and indexed by course + semester
+  - course reference PDFs preceded by the “课程_” text marker, archived immutably under books/<book-id>/ and indexed by course + semester
 
 This runner does not perform general textbook translation. Course reference PDFs
 are retained and parsed locally as source material that lecture notes may cite.
@@ -854,11 +854,12 @@ def advance_course_pdf_marker(
 
 
 def is_course_reference_pdf(file_name: str, tagged_by_chat_marker: bool = False) -> bool:
-    """Classify course PDFs using the marker result captured before state advances."""
-    if Path(str(file_name or "")).suffix.lower() != ".pdf":
+    """Classify course reference PDFs. Recognition is chat-marker-only: the user
+    must first send the “课程_” text marker, then the PDF. Filename prefixes no
+    longer trigger classification (removed 2026-12-02 to avoid accidental intake)."""
+    if not tagged_by_chat_marker:
         return False
-    named_course_pdf = Path(str(file_name)).stem.lower().startswith(("课程_", "course_"))
-    return named_course_pdf or tagged_by_chat_marker
+    return Path(str(file_name or "")).suffix.lower() == ".pdf"
 
 
 def select_new_user_messages(messages: list[dict], state: dict) -> tuple[list[dict], bool]:

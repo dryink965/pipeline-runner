@@ -165,8 +165,9 @@ class CourseIntakeTests(unittest.TestCase):
         self.assertTrue(tagged_pdf)
         self.assertIsNone(next_marker)
         self.assertTrue(module.is_course_reference_pdf("unchanged-name.pdf", tagged_pdf))
-        self.assertTrue(module.is_course_reference_pdf("课程_讲义.pdf"))
-        self.assertTrue(module.is_course_reference_pdf("course_notes.pdf"))
+        # Filename prefixes no longer classify (removed 2026-12-02): marker-only path.
+        self.assertFalse(module.is_course_reference_pdf("课程_讲义.pdf"))
+        self.assertFalse(module.is_course_reference_pdf("course_notes.pdf"))
         self.assertFalse(module.is_course_reference_pdf("unchanged-name.pdf"))
         self.assertFalse(module.is_course_reference_pdf("course_notes.docx", True))
 

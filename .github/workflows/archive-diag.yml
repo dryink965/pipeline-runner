@@ -32,14 +32,14 @@ jobs:
       - name: Probe release creation shapes
         id: probe
         env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          GITHUB_REPOSITORY: dryink965/textbook-translation-automation
+          RELEASE_TOKEN: ${{ secrets.INBOX_TOKEN }}
+          ARCHIVE_REPOSITORY: dryink965/textbook-translation-automation
           EXISTING_TAG: ${{ github.event.inputs.existing_tag }}
         shell: python
         run: |
           import hashlib, json, os, subprocess, urllib.request, urllib.error
 
-          repo = os.environ["GITHUB_REPOSITORY"]
+          repo = os.environ.get("ARCHIVE_REPOSITORY", "") or os.environ["GITHUB_REPOSITORY"]
           tok = os.environ["RELEASE_TOKEN"]
           root = "https://api.github.com/repos/" + repo
           tag_fp = hashlib.sha256(tok.encode()).hexdigest()[:8] + "/len" + str(len(tok))

@@ -131,12 +131,15 @@ jobs:
           MINERU_API_TOKEN: ${{ secrets.MINERU_API_TOKEN }}
           COURSE_LANE_ENABLED: "1"
           GITHUB_TOKEN: ${{ secrets.RUNNER_PAT }}
-          # RUNNER_PAT can push via the git protocol but is blind on the REST
-          # releases/git-data layer (422 "tag_name is not a valid tag" even for
-          # an existing tag). The archive module prefers RELEASE_TOKEN for REST
-          # release calls; INBOX_TOKEN has the Contents scope that covers it.
+          # The archive module must target the private textbook repo, NOT the
+          # workflow's own repo. GITHUB_REPOSITORY is a protected Actions
+          # default: env overrides of that name are silently ignored (proven
+          # by the 2026-12-03 release diagnostics), which is what sent every
+          # heartbeat archive POST to pipeline-runner and produced the
+          # misleading 422 "tag_name is not a valid tag". ARCHIVE_REPOSITORY
+          # is a plain custom variable and takes priority inside the module.
           RELEASE_TOKEN: ${{ secrets.INBOX_TOKEN }}
-          GITHUB_REPOSITORY: dryink965/textbook-translation-automation
+          ARCHIVE_REPOSITORY: dryink965/textbook-translation-automation
         shell: bash
         run: |
           set +e

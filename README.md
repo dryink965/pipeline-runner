@@ -5,7 +5,7 @@ This public repository hosts GitHub Actions runners for two separate private wor
 ## Responsibilities
 
 - `.github/workflows/feishu-inbox.yml` — course-only Feishu intake heartbeat for Bilibili links, lecture recordings, board images, and explicitly identified course reference PDFs. Course materials are stored in the private `course-notes-inbox` repository.
-- `.github/workflows/feishu-textbook-inbox.yml` — textbook Feishu polling every 10 minutes (`*/10 * * * *`). It checks out `textbook-translation-automation/book-inbox` with `RUNNER_PAT`, runs the private repository's `scripts/feishu_inbox.py`, and commits parsed outputs plus intake state back to that private branch. Original PDFs are archived as private GitHub Release assets; the public runner log suppresses filenames, message IDs, MinerU output, and extracted content.
+- `.github/workflows/feishu-textbook-inbox.yml` — textbook Feishu intake on a self-perpetuating 10-minute heartbeat (workflow_dispatch rearm loop; GitHub schedule events stopped firing for this repository). It checks out `textbook-translation-automation/book-inbox` with `RUNNER_PAT`, runs the private repository's `scripts/feishu_inbox.py`, and commits parsed outputs plus intake state back to that private branch. Original PDFs are archived as private GitHub Release assets; the public runner log suppresses filenames, message IDs, MinerU output, and extracted content.
 - `.github/workflows/build-pdf.yml` — manually dispatched PDF compiler/publisher. It builds from the private textbook repository, writes the validated PDF and build metadata back to `book-inbox`, and publishes the configured translation package to the V3 site.
 - `.github/workflows/course-notes-bilibili.yml` — acquires Bilibili/Feishu media, writes `lecture.yaml`, archives the source, and runs Stage 0 ingestion/transcription.
 - `.github/workflows/course-textbook-parse.yml` — locally parses course/semester reference books with MinerU Basic. This is separate from the general textbook translation pipeline.
@@ -43,7 +43,7 @@ Secrets are injected only by GitHub Actions and must never be committed or print
 ## Polling schedules
 
 - Course intake: `.github/workflows/feishu-inbox.yml` uses its self-perpetuating 15-minute heartbeat. Stop it with `rearm=false` or disable that workflow.
-- Textbook intake: `.github/workflows/feishu-textbook-inbox.yml` uses a cron schedule of every 10 minutes (`*/10 * * * *`). It safely skips work until `RUNNER_PAT`, Feishu credentials, and `MINERU_API_TOKEN` are configured.
+- Textbook intake: `.github/workflows/feishu-textbook-inbox.yml` uses a self-perpetuating 10-minute heartbeat (each run dispatches its successor first; stop with `rearm=false` or disable the workflow). It safely skips work until `RUNNER_PAT`, Feishu credentials, and `MINERU_API_TOKEN` are configured.
 
 ## Validation
 
@@ -54,3 +54,4 @@ python -m unittest discover -s tests -v
 ```
 
 The workflow static-check job validates Python compilation, tests, and YAML structure on pull requests.
+

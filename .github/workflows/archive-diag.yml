@@ -67,8 +67,58 @@ jobs:
           print("GET /commits/book-inbox ->", st, json.dumps(head)[:300])
           sha = head.get("sha", "")
           if not sha:
-              print("FATAL: no sha; aborting probe matrix")
+              print("(branch-name ref unresolvable from here; trying object-sha forms)")
+              # object-level probes: the checkout has the real HEAD locally
+              done = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+              sha = (done.stdout or "").strip()
+              st_o, head_o = api("GET", "/commits/" + sha)
+              print("GET /commits/<full-sha> ->", st_o, json.dumps(head_o)[:200])
+              st_r, ref_r = api("GET", "/git/ref/heads/book-inbox")
+              print("GET /git/ref/heads/book-inbox ->", st_r, json.dumps(ref_r)[:200])
+              st_b, br_r = api("GET", "/branches/book-inbox")
+              print("GET /branches/book-inbox ->", st_b, json.dumps(br_r)[:200])
+          if not sha:
+              print("FATAL: no sha available; aborting probe matrix")
               raise SystemExit(1)
+
+          # GraphQL probe: same credential, different service surface
+          gql = json.dumps({"query": "query($o:String!,$n:String!){repository(owner:$o,name:$n){id nameWithOwner defaultBranchRef{id name}}}", "variables": {"o": "dryink965", "n": "textbook-translation-automation"}}).encode()
+          greq = urllib.request.Request("https://api.github.com/graphql", data=gql, method="POST", headers={
+              "Authorization": "Bearer " + tok,
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "textbook-translation-automation",
+              "Content-Type": "application/json",
+          })
+          try:
+              with urllib.request.urlopen(greq, timeout=60) as gr:
+                  gbody = json.loads(gr.read().decode())
+                  gid = (gbody.get("data", {}).get("repository", {}) or {}).get("id", "")
+                  print("GraphQL repository.id ->", "ok id_len=" + str(len(gid)) if gid else json.dumps(gbody)[:300])
+          except urllib.error.HTTPError as e:
+              print("GraphQL probe -> HTTP", e.code, e.read().decode("utf-8", "replace")[:300])
+              gid = ""
+          if gid:
+              m = json.dumps({"query": "mutation($i:CreateReleaseInput!){createRelease(input:$i){release{id tagName}}}", "variables": {"i": {"repositoryId": gid, "tagName": "retype-diag-gql-" + sha[:8], "description": "diag", "draft": False, "prerelease": False}}}).encode()
+              greq2 = urllib.request.Request("https://api.github.com/graphql", data=m, method="POST", headers={
+                  "Authorization": "Bearer " + tok,
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "textbook-translation-automation",
+                  "Content-Type": "application/json",
+              })
+              try:
+                  with urllib.request.urlopen(greq2, timeout=60) as gr2:
+                      gbody2 = json.loads(gr2.read().decode())
+                      rel = ((gbody2.get("data", {}) or {}).get("createRelease", {}) or {}).get("release", {}) or {}
+                      if rel.get("id"):
+                          print("GraphQL createRelease -> OK tag=" + str(rel.get("tagName")))
+                          d = json.dumps({"query": "mutation($i:DeleteReleaseInput!){deleteRelease(input:$i){clientMutationId}}", "variables": {"i": {"releaseId": rel["id"]}}}).encode()
+                          urllib.request.urlopen(urllib.request.Request("https://api.github.com/graphql", data=d, method="POST", headers={"Authorization": "Bearer " + tok, "User-Agent": "x", "Content-Type": "application/json"}), timeout=60)
+                          s, _ = api("DELETE", "/git/refs/tags/retype-diag-gql-" + sha[:8])
+                          print("  cleanup ->", s)
+                      else:
+                          print("GraphQL createRelease ->", json.dumps(gbody2)[:300])
+              except urllib.error.HTTPError as e:
+                  print("GraphQL createRelease -> HTTP", e.code, e.read().decode("utf-8", "replace")[:300])
 
           def cleanup(release_id=None, ref=None):
               if release_id:

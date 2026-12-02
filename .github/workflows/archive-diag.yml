@@ -45,10 +45,10 @@ jobs:
           tag_fp = hashlib.sha256(tok.encode()).hexdigest()[:8] + "/len" + str(len(tok))
           print("token fp:", tag_fp)
 
-          def api(method, path, body=None):
+          def api(method, path, body=None, base=None, token=None):
               data = json.dumps(body).encode() if body is not None else None
-              req = urllib.request.Request(root + path, data=data, method=method, headers={
-                  "Authorization": "Bearer " + tok,
+              req = urllib.request.Request((base or root) + path, data=data, method=method, headers={
+                  "Authorization": "Bearer " + (token or tok),
                   "Accept": "application/vnd.github+json",
                   "User-Agent": "textbook-translation-automation",
                   "X-GitHub-Api-Version": "2026-03-10",
@@ -63,14 +63,22 @@ jobs:
               except Exception as e:
                   return -1, {"raw": repr(e)[:300]}
 
+          # 0) control: public repo REST from the same IP, same credential
+          st_p, pub = api("GET", "/commits/main?per_page=1",
+                          base="https://api.github.com/repos/dryink965/pipeline-runner")
+          print("CTRL public repo GET /commits/main ->", st_p,
+                (pub.get("sha", "")[:10] if st_p == 200 else json.dumps(pub)[:200]))
+
+          # 1) branch-name REST on the private repo
           st, head = api("GET", "/commits/book-inbox")
           print("GET /commits/book-inbox ->", st, json.dumps(head)[:300])
           sha = head.get("sha", "")
           if not sha:
-              print("(branch-name ref unresolvable from here; trying object-sha forms)")
-              # object-level probes: the checkout has the real HEAD locally
-              done = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+              # 2) real HEAD from the successful git checkout
+              done = subprocess.run(["git", "rev-parse", "HEAD"], cwd="textbook-repo",
+                                    capture_output=True, text=True, timeout=30)
               sha = (done.stdout or "").strip()
+              print("git rev-parse HEAD (textbook-repo) ->", sha[:10] if sha else "(empty)")
               st_o, head_o = api("GET", "/commits/" + sha)
               print("GET /commits/<full-sha> ->", st_o, json.dumps(head_o)[:200])
               st_r, ref_r = api("GET", "/git/ref/heads/book-inbox")
@@ -81,45 +89,51 @@ jobs:
               print("FATAL: no sha available; aborting probe matrix")
               raise SystemExit(1)
 
-          # GraphQL probe: same credential, different service surface
-          gql = json.dumps({"query": "query($o:String!,$n:String!){repository(owner:$o,name:$n){id nameWithOwner defaultBranchRef{id name}}}", "variables": {"o": "dryink965", "n": "textbook-translation-automation"}}).encode()
-          greq = urllib.request.Request("https://api.github.com/graphql", data=gql, method="POST", headers={
+          # 3) GraphQL surface
+          gql_headers = {
               "Authorization": "Bearer " + tok,
               "Accept": "application/vnd.github+json",
               "User-Agent": "textbook-translation-automation",
               "Content-Type": "application/json",
-          })
-          try:
-              with urllib.request.urlopen(greq, timeout=60) as gr:
-                  gbody = json.loads(gr.read().decode())
-                  gid = (gbody.get("data", {}).get("repository", {}) or {}).get("id", "")
-                  print("GraphQL repository.id ->", "ok id_len=" + str(len(gid)) if gid else json.dumps(gbody)[:300])
-          except urllib.error.HTTPError as e:
-              print("GraphQL probe -> HTTP", e.code, e.read().decode("utf-8", "replace")[:300])
-              gid = ""
-          if gid:
-              m = json.dumps({"query": "mutation($i:CreateReleaseInput!){createRelease(input:$i){release{id tagName}}}", "variables": {"i": {"repositoryId": gid, "tagName": "retype-diag-gql-" + sha[:8], "description": "diag", "draft": False, "prerelease": False}}}).encode()
-              greq2 = urllib.request.Request("https://api.github.com/graphql", data=m, method="POST", headers={
-                  "Authorization": "Bearer " + tok,
-                  "Accept": "application/vnd.github+json",
-                  "User-Agent": "textbook-translation-automation",
-                  "Content-Type": "application/json",
-              })
+          }
+          def gql(query, variables):
+              payload = json.dumps({"query": query, "variables": variables}).encode()
+              req = urllib.request.Request("https://api.github.com/graphql", data=payload,
+                                           method="POST", headers=gql_headers)
               try:
-                  with urllib.request.urlopen(greq2, timeout=60) as gr2:
-                      gbody2 = json.loads(gr2.read().decode())
-                      rel = ((gbody2.get("data", {}) or {}).get("createRelease", {}) or {}).get("release", {}) or {}
-                      if rel.get("id"):
-                          print("GraphQL createRelease -> OK tag=" + str(rel.get("tagName")))
-                          d = json.dumps({"query": "mutation($i:DeleteReleaseInput!){deleteRelease(input:$i){clientMutationId}}", "variables": {"i": {"releaseId": rel["id"]}}}).encode()
-                          urllib.request.urlopen(urllib.request.Request("https://api.github.com/graphql", data=d, method="POST", headers={"Authorization": "Bearer " + tok, "User-Agent": "x", "Content-Type": "application/json"}), timeout=60)
-                          s, _ = api("DELETE", "/git/refs/tags/retype-diag-gql-" + sha[:8])
-                          print("  cleanup ->", s)
-                      else:
-                          print("GraphQL createRelease ->", json.dumps(gbody2)[:300])
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return r.status, json.loads(r.read().decode())
               except urllib.error.HTTPError as e:
-                  print("GraphQL createRelease -> HTTP", e.code, e.read().decode("utf-8", "replace")[:300])
+                  return e.code, {"raw": e.read().decode("utf-8", "replace")[:300]}
 
+          st_g, gbody = gql(
+              "query($o:String!,$n:String!){repository(owner:$o,name:$n){id nameWithOwner defaultBranchRef{id name}}}",
+              {"o": "dryink965", "n": "textbook-translation-automation"})
+          gid = ""
+          if st_g == 200 and (gbody.get("data") or {}).get("repository"):
+              rep = gbody["data"]["repository"]
+              gid = rep.get("id", "")
+              print("GraphQL repository ->", st_g, "id_len=" + str(len(gid)),
+                    "defaultBranch=" + str((rep.get("defaultBranchRef") or {}).get("name")))
+          else:
+              print("GraphQL repository ->", st_g, json.dumps(gbody)[:300])
+
+          if gid:
+              st_m, mbody = gql(
+                  "mutation($i:CreateReleaseInput!){createRelease(input:$i){release{id tagName}}}",
+                  {"i": {"repositoryId": gid, "tagName": "retype-diag-gql-" + sha[:8],
+                         "description": "diag", "draft": False, "prerelease": False}})
+              rel = (((mbody.get("data") or {}) if st_m == 200 else {}).get("createRelease") or {}).get("release") or {}
+              if rel.get("id"):
+                  print("GraphQL createRelease -> OK tag=" + str(rel.get("tagName")))
+                  gql("mutation($i:DeleteReleaseInput!){deleteRelease(input:$i){clientMutationId}}",
+                      {"i": {"releaseId": rel["id"]}})
+                  s, _ = api("DELETE", "/git/refs/tags/retype-diag-gql-" + sha[:8])
+                  print("  cleanup(ref) ->", s)
+              else:
+                  print("GraphQL createRelease ->", st_m, json.dumps(mbody)[:300])
+
+          # 4) REST release matrix
           def cleanup(release_id=None, ref=None):
               if release_id:
                   s, _ = api("DELETE", "/releases/" + str(release_id))
@@ -128,9 +142,6 @@ jobs:
                   s, _ = api("DELETE", "/git/refs/tags/" + ref)
                   print("  cleanup ref", ref, "->", s)
 
-          existing = os.environ.get("EXISTING_TAG", "").strip()
-
-          # A: create a brand-new tag via commitish
           tag_a = "retype-diag-a-" + sha[:8]
           st_a, r_a = api("POST", "/releases", {
               "tag_name": tag_a, "target_commitish": sha,
@@ -139,15 +150,14 @@ jobs:
           if st_a in (200, 201):
               cleanup(r_a["id"], tag_a)
 
+          existing = os.environ.get("EXISTING_TAG", "").strip()
           if existing:
-              # B: attach to existing tag, with commitish
               st_b, r_b = api("POST", "/releases", {
                   "tag_name": existing, "target_commitish": sha,
                   "name": "diag-b", "body": "diag", "draft": False, "prerelease": False})
               print("B attach-existing+commitish ->", st_b, json.dumps(r_b)[:200])
               if st_b in (200, 201):
                   cleanup(r_b["id"])
-              # C: attach to existing tag, no commitish
               st_c, r_c = api("POST", "/releases", {
                   "tag_name": existing,
                   "name": "diag-c", "body": "diag", "draft": False, "prerelease": False})

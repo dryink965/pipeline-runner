@@ -32,7 +32,7 @@ jobs:
       - name: Probe release creation shapes
         id: probe
         env:
-          RELEASE_TOKEN: ${{ secrets.INBOX_TOKEN }}
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           GITHUB_REPOSITORY: dryink965/textbook-translation-automation
           EXISTING_TAG: ${{ github.event.inputs.existing_tag }}
         shell: python
@@ -60,10 +60,15 @@ jobs:
                       return r.status, (json.loads(payload) if payload else {})
               except urllib.error.HTTPError as e:
                   return e.code, {"raw": e.read().decode("utf-8", "replace")[:400]}
+              except Exception as e:
+                  return -1, {"raw": repr(e)[:300]}
 
           st, head = api("GET", "/commits/book-inbox")
-          sha = head["sha"]
-          print("HEAD:", sha[:10], "probe status:", st)
+          print("GET /commits/book-inbox ->", st, json.dumps(head)[:300])
+          sha = head.get("sha", "")
+          if not sha:
+              print("FATAL: no sha; aborting probe matrix")
+              raise SystemExit(1)
 
           def cleanup(release_id=None, ref=None):
               if release_id:

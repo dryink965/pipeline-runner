@@ -24,7 +24,7 @@ The Feishu course lane supports:
 - Bilibili video URLs;
 - audio/video lecture recordings;
 - board-image batches associated with an existing classroom recording and lecture;
-- course reference PDFs, including the one-shot `课程_` / `course_` marker flow and course/semester catalogue registration.
+- course reference PDFs, via the one-shot `课程_` / `course_` text marker flow (filename prefixes intentionally not recognized) and course/semester catalogue registration.
 
 Recordings and Bilibili URLs collect course/lecture metadata and dispatch `course-notes-bilibili.yml`. Board images are archived under the matching lecture, but the current Stage-0 report explicitly marks image processing as deferred to M2; archiving does not yet mean that images are incorporated into generated notes. Course reference PDFs are retained immutably and parsed by the separate local MinerU workflow; selected textbook sections are consumed by the private lecture generator and are not translated as standalone textbooks.
 

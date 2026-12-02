@@ -1,0 +1,105 @@
+name: Release API Diagnostic (retypeset archive)
+
+# One-shot diagnostic: probe which POST /releases shapes work from
+# GitHub-hosted runner IPs with the RELEASE_TOKEN credential. Values are
+# never printed; only HTTP statuses and GitHub error bodies (no secrets).
+
+on:
+  workflow_dispatch:
+    inputs:
+      existing_tag:
+        description: 'Existing tag to attach against (leave empty to probe create-only)'
+        required: false
+        default: 'source-pdf-sha256-bc41b6b35ca5e09408b917d53d04c80b5bb9e4ba314fae2659e130548bc28450'
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the private textbook repository (for HEAD sha)
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          path: textbook-repo
+          fetch-depth: 1
+
+      - name: Probe release creation shapes
+        id: probe
+        env:
+          RELEASE_TOKEN: ${{ secrets.INBOX_TOKEN }}
+          GITHUB_REPOSITORY: dryink965/textbook-translation-automation
+          EXISTING_TAG: ${{ github.event.inputs.existing_tag }}
+        shell: python
+        run: |
+          import hashlib, json, os, subprocess, urllib.request, urllib.error
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tok = os.environ["RELEASE_TOKEN"]
+          root = "https://api.github.com/repos/" + repo
+          tag_fp = hashlib.sha256(tok.encode()).hexdigest()[:8] + "/len" + str(len(tok))
+          print("token fp:", tag_fp)
+
+          def api(method, path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(root + path, data=data, method=method, headers={
+                  "Authorization": "Bearer " + tok,
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "textbook-translation-automation",
+                  "X-GitHub-Api-Version": "2026-03-10",
+                  "Content-Type": "application/json",
+              })
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      payload = r.read()
+                      return r.status, (json.loads(payload) if payload else {})
+              except urllib.error.HTTPError as e:
+                  return e.code, {"raw": e.read().decode("utf-8", "replace")[:400]}
+
+          st, head = api("GET", "/commits/book-inbox")
+          sha = head["sha"]
+          print("HEAD:", sha[:10], "probe status:", st)
+
+          def cleanup(release_id=None, ref=None):
+              if release_id:
+                  s, _ = api("DELETE", "/releases/" + str(release_id))
+                  print("  cleanup release", release_id, "->", s)
+              if ref:
+                  s, _ = api("DELETE", "/git/refs/tags/" + ref)
+                  print("  cleanup ref", ref, "->", s)
+
+          existing = os.environ.get("EXISTING_TAG", "").strip()
+
+          # A: create a brand-new tag via commitish
+          tag_a = "retype-diag-a-" + sha[:8]
+          st_a, r_a = api("POST", "/releases", {
+              "tag_name": tag_a, "target_commitish": sha,
+              "name": "diag-a", "body": "diag", "draft": False, "prerelease": False})
+          print("A create-new-tag+commitish ->", st_a, json.dumps(r_a)[:200])
+          if st_a in (200, 201):
+              cleanup(r_a["id"], tag_a)
+
+          if existing:
+              # B: attach to existing tag, with commitish
+              st_b, r_b = api("POST", "/releases", {
+                  "tag_name": existing, "target_commitish": sha,
+                  "name": "diag-b", "body": "diag", "draft": False, "prerelease": False})
+              print("B attach-existing+commitish ->", st_b, json.dumps(r_b)[:200])
+              if st_b in (200, 201):
+                  cleanup(r_b["id"])
+              # C: attach to existing tag, no commitish
+              st_c, r_c = api("POST", "/releases", {
+                  "tag_name": existing,
+                  "name": "diag-c", "body": "diag", "draft": False, "prerelease": False})
+              print("C attach-existing-no-commitish ->", st_c, json.dumps(r_c)[:200])
+              if st_c in (200, 201):
+                  cleanup(r_c["id"])
+
+      - name: Summary
+        shell: bash
+        run: echo "Diagnostic complete. See the probe step output for statuses."

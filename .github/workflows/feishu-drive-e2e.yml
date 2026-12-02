@@ -1,0 +1,113 @@
+name: Feishu Drive E2E (retypeset phase 1)
+
+# Manual connectivity battery for the Feishu Drive lane (plan phase 1):
+# list the inbox, download a PDF with hash verification, ensure the
+# processing/delivery folders, upload small + large test files with a
+# roundtrip verification, and exercise the error path. Results are committed
+# to the private repository; this public log only shows check lines.
+
+on:
+  workflow_dispatch:
+    inputs:
+      inbox_folder_token:
+        description: 'Inbox folder token (empty = read retypeset/config/feishu_drive.json on book-inbox)'
+        required: false
+        default: ''
+      skip_large_upload:
+        description: 'Skip the 21 MiB chunked upload roundtrip'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Preflight secrets
+        id: preflight
+        shell: bash
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          RUNNER_PAT: ${{ secrets.RUNNER_PAT }}
+        run: |
+          if [ -z "$FEISHU_APP_ID" ] || [ -z "$FEISHU_APP_SECRET" ] || [ -z "$RUNNER_PAT" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Feishu Drive e2e is safely skipped: required secrets are not configured."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the private textbook repository
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          path: textbook-repo
+          fetch-depth: 0
+
+      - name: Run the connectivity battery
+        if: always() && steps.preflight.outputs.ready == 'true'
+        working-directory: textbook-repo
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+        shell: bash
+        run: |
+          set +e
+          ARGS=(--inbox "${{ github.event.inputs.inbox_folder_token }}" --config-out retypeset/config/feishu_drive.json --report-out retypeset/logs/feishu-drive-e2e-${GITHUB_RUN_ID}.json)
+          if [ "${{ github.event.inputs.skip_large_upload }}" = "true" ]; then
+            ARGS+=(--skip-large)
+          fi
+          python3 scripts/feishu_drive.py selftest "${ARGS[@]}"
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Feishu Drive e2e battery reported failures (exit $status); details are in the committed report, not this public log."
+          fi
+          exit "$status"
+
+      - name: Commit report and folder config to the private repository
+        if: always() && steps.preflight.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd textbook-repo
+          if [ -z "$(git status --porcelain --untracked-files=all -- retypeset/)" ]; then
+            echo "No retypeset artifacts changed."
+            exit 0
+          fi
+          git config user.name "retypeset-e2e[bot]"
+          git config user.email "retypeset-e2e[bot]@users.noreply.github.com"
+          git add -- retypeset/
+          outside=$(git diff --cached --name-only | grep -v '^retypeset/' || true)
+          if [ -n "$outside" ]; then
+            echo "::error::Unexpected staged paths outside retypeset/: $outside"
+            exit 1
+          fi
+          git commit -m "retypeset: feishu drive e2e report (run ${GITHUB_RUN_ID})" >/dev/null
+          for attempt in 1 2 3; do
+            if ! git fetch origin book-inbox >/dev/null 2>&1; then
+              echo "Could not refresh the private branch (attempt $attempt/3)."
+              sleep 10
+              continue
+            fi
+            if ! git rebase origin/book-inbox >/dev/null 2>&1; then
+              git rebase --abort >/dev/null 2>&1 || true
+              echo "Private branch changed concurrently; retrying (attempt $attempt/3)."
+              sleep 10
+              continue
+            fi
+            if git push origin HEAD:book-inbox >/dev/null 2>&1; then
+              echo "E2E report committed to the private repository."
+              exit 0
+            fi
+            echo "Private push did not complete (attempt $attempt/3); retrying."
+            sleep 10
+          done
+          echo "::error::Could not publish the e2e report after 3 attempts."
+          exit 1

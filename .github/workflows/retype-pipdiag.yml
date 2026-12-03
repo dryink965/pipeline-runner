@@ -1,0 +1,68 @@
+name: Retype pip deep diagnosis
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the private textbook repository
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          path: textbook-repo
+          fetch-depth: 0
+
+      - name: Instrumented pip install exactly as ensure_parse_deps does
+        working-directory: textbook-repo
+        shell: bash
+        run: |
+          python3 - <<'PY' 2>&1
+          import subprocess, sys, site, os, glob
+          print("executable:", sys.executable)
+          print("ENABLE_USER_SITE:", site.ENABLE_USER_SITE)
+          print("usersite:", site.getusersitepackages())
+          print("HOME:", os.environ.get("HOME"))
+          print("-- pip install (as ensure_parse_deps) --")
+          r = subprocess.run(
+              [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "requests", "pypdf"],
+          )
+          print("pip exit:", r.returncode)
+          usp = site.getusersitepackages()
+          print("usersite exists:", os.path.isdir(usp))
+          print("usersite pypdf entries:", glob.glob(usp + "/pypdf*"))
+          try:
+              import pypdf
+              print("import OK:", pypdf.__version__)
+          except Exception as e:
+              print("import FAIL:", type(e).__name__, e)
+              import importlib.util as iu
+              print("find_spec pypdf:", iu.find_spec("pypdf"))
+              print("sys.path:")
+              for p in sys.path:
+                  print("   ", p)
+          PY
+
+      - name: Intake again with echo (should pass the gate now)
+        working-directory: textbook-repo
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          MINERU_API_TOKEN: ${{ secrets.MINERU_API_TOKEN }}
+          COURSE_LANE_ENABLED: "1"
+          GITHUB_TOKEN: ${{ secrets.RUNNER_PAT }}
+          RELEASE_TOKEN: ${{ secrets.INBOX_TOKEN }}
+          ARCHIVE_REPOSITORY: dryink965/textbook-translation-automation
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/feishu_inbox.py 2>&1 | head -60
+          echo "intake exit: $?"
+          exit 0

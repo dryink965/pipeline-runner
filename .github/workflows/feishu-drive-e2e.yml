@@ -14,7 +14,7 @@ on:
         required: false
         default: ''
       skip_large_upload:
-        description: 'Skip the 21 MiB chunked upload roundtrip'
+        description: 'Skip the 8 MiB chunked upload roundtrip'
         required: false
         default: 'false'
 

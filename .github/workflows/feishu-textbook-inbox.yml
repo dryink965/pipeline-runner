@@ -156,14 +156,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "$(git -C textbook-repo status --porcelain --untracked-files=all -- books/ incoming/)" ]; then
+          if [ -z "$(git -C textbook-repo status --porcelain --untracked-files=all -- books/ incoming/ retypeset/tasks/)" ]; then
             echo "No private textbook data changed."
             exit 0
           fi
 
           git -C textbook-repo config user.name "textbook-intake[bot]"
           git -C textbook-repo config user.email "textbook-intake[bot]@users.noreply.github.com"
-          git -C textbook-repo add -A -- books/ incoming/
+          git -C textbook-repo add -A -- books/ incoming/ retypeset/tasks/
           if git -C textbook-repo diff --cached --quiet; then
             echo "No staged private textbook changes."
             exit 0

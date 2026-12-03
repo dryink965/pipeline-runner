@@ -1,0 +1,52 @@
+name: Retype gate diagnosis (echo intake output)
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the private textbook repository
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          path: textbook-repo
+          fetch-depth: 0
+
+      - name: Environment facts
+        working-directory: textbook-repo
+        shell: bash
+        run: |
+          echo "== python =="
+          python3 -c "import sys, site; print(sys.executable); print(sys.version); print('no_user_site:', sys.flags.no_user_site); print('ENABLE_USER_SITE:', site.ENABLE_USER_SITE); print('user site:', site.getusersitepackages())"
+          echo "== shadowing check =="
+          ls scripts/ | sort
+          echo "== raw import =="
+          python3 -c "import pypdf; print('pypdf preinstalled', pypdf.__version__)" || echo "pypdf NOT importable in bare python"
+          echo "== env python vars =="
+          env | grep -i -E "python|pip" || echo "(no python/pip env vars)"
+
+      - name: Run intake exactly like the heartbeat, but echo the log
+        working-directory: textbook-repo
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          MINERU_API_TOKEN: ${{ secrets.MINERU_API_TOKEN }}
+          COURSE_LANE_ENABLED: "1"
+          GITHUB_TOKEN: ${{ secrets.RUNNER_PAT }}
+          RELEASE_TOKEN: ${{ secrets.INBOX_TOKEN }}
+          ARCHIVE_REPOSITORY: dryink965/textbook-translation-automation
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/feishu_inbox.py 2>&1 | tee "${RUNNER_TEMP}/intake-echo.log"
+          status=$?
+          echo "intake exit status: $status"
+          exit 0

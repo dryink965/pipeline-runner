@@ -1,0 +1,91 @@
+name: Retype T01 seed (upload acceptance PDF into the drive inbox)
+
+# Phase 2 acceptance T01: a new PDF appears in the 01-收件箱 folder; the next
+# heartbeat scan must discover it within ten minutes and run the task through
+# the phase-2 state machine. The uploaded file is a minimal synthetic one-page
+# PDF, clearly named as an acceptance test.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check out the private textbook repository (feishu_drive module + config)
+        uses: actions/checkout@v4
+        with:
+          repository: dryink965/textbook-translation-automation
+          ref: book-inbox
+          token: ${{ secrets.RUNNER_PAT }}
+          path: textbook-repo
+          fetch-depth: 1
+
+      - name: Craft a minimal one-page PDF and upload it to the drive inbox
+        working-directory: textbook-repo
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+        shell: python
+        run: |
+          import json
+          import sys
+          import urllib.parse
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from feishu_drive import FeishuDrive
+
+          def build_minimal_pdf(path: Path) -> None:
+              objects = [
+                  b"<< /Type /Catalog /Pages 2 0 R >>",
+                  b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                  b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                  b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                  b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+              ]
+              stream = (
+                  b"BT /F1 12 Tf 72 720 Td "
+                  b"(Retype T01 acceptance: auto intake task lifecycle test) Tj ET"
+              )
+              objects.append(
+                  b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n"
+                  + stream + b"\nendstream"
+              )
+              out = bytearray(b"%PDF-1.4\n")
+              offsets = []
+              for number, obj in enumerate(objects, start=1):
+                  offsets.append(len(out))
+                  out += str(number).encode() + b" 0 obj\n" + obj + b"\n"
+              xref_pos = len(out)
+              out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n"
+              out += b"0000000000 65535 f \n"
+              for offset in offsets:
+                  out += ("%010d 00000 n \n" % offset).encode()
+              out += (
+                  b"trailer\n<< /Size " + str(len(objects) + 1).encode()
+                  + b" /Root 1 0 R >>\nstartxref\n" + str(xref_pos).encode()
+                  + b"\n%%EOF\n"
+              )
+              path.write_bytes(bytes(out))
+
+          pdf_path = Path("t01-acceptance.pdf")
+          build_minimal_pdf(pdf_path)
+          print("crafted synthetic pdf:", pdf_path.stat().st_size, "bytes")
+
+          config = json.loads(Path("retypeset/config/feishu_drive.json").read_text(encoding="utf-8"))
+          inbox = str(config.get("inbox_folder_token") or "")
+          if not inbox:
+              raise SystemExit("config has no inbox_folder_token")
+
+          drive = FeishuDrive()
+          result = drive.upload_file(
+              inbox, pdf_path,
+              file_name="重排验收T01-自动收书生命周期测试.pdf",
+          )
+          print("uploaded to inbox: size=%sB file_token=%s..." % (
+              result.get("size"), str(result.get("file_token"))[:8]))

@@ -83,6 +83,7 @@ jobs:
               raise SystemExit("config has no inbox_folder_token")
 
           drive = FeishuDrive()
+          drive.auth()
           result = drive.upload_file(
               inbox, pdf_path,
               file_name="重排验收T01-自动收书生命周期测试.pdf",

@@ -129,6 +129,10 @@ jobs:
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           MINERU_API_TOKEN: ${{ secrets.MINERU_API_TOKEN }}
+          # Bound a stuck MinerU batch: the chained heartbeat must not wait
+          # hours behind one slow batch (the standalone build workflows keep
+          # the 5-hour default because they do not set this variable).
+          MINERU_MAX_WAIT_SECONDS: "1200"
           COURSE_LANE_ENABLED: "1"
           GITHUB_TOKEN: ${{ secrets.RUNNER_PAT }}
           # The archive module must target the private textbook repo, NOT the

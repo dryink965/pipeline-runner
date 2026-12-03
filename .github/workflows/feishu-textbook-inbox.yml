@@ -8,7 +8,7 @@ name: Textbook Feishu intake (private textbook repository)
 # Heartbeat instead of cron: GitHub's schedule event stopped firing for this repository
 # (0 scheduled runs while the course lane's self-dispatched heartbeat kept running).
 # Each run dispatches its own successor BEFORE doing work, then paces itself to the
-# 10-minute mark, so a missed tick or a crashed run cannot break the chain.
+# 5-minute mark, so a missed tick or a crashed run cannot break the chain.
 # Stop the loop with rearm=false, or disable this workflow in the Actions tab.
 
 on:
@@ -20,7 +20,7 @@ on:
         default: "true"
         type: string
       pace:
-        description: "Sleep until the 10-minute mark before working (false = work immediately)"
+        description: "Sleep until the 5-minute mark before working (false = work immediately)"
         required: false
         default: "true"
         type: string
@@ -35,7 +35,7 @@ concurrency:
 env:
   OWNER_REPO: dryink965/pipeline-runner
   HEARTBEAT_FILE: feishu-textbook-inbox.yml
-  HEARTBEAT_MINUTES: "10"
+  HEARTBEAT_MINUTES: "5"
 
 jobs:
   intake:
@@ -77,7 +77,7 @@ jobs:
           echo "::error::could not dispatch the next heartbeat; the loop stops until this workflow is run again."
           exit 1
 
-      - name: Pace to the next 10-minute mark
+      - name: Pace to the next 5-minute mark
         if: ${{ inputs.pace != 'false' }}
         env:
           SELF_STARTED: ${{ steps.self.outputs.started_at }}
@@ -86,7 +86,7 @@ jobs:
           import datetime as dt, os, time
           started = os.environ["SELF_STARTED"]
           t0 = dt.datetime.fromisoformat(started.replace("Z", "+00:00"))
-          step = int(os.environ.get("HEARTBEAT_MINUTES", "10")) * 60
+          step = int(os.environ.get("HEARTBEAT_MINUTES", "5")) * 60
           left = t0.timestamp() + step - time.time()
           if left > 0:
               left = min(left, step + 120)

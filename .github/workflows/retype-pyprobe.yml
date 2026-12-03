@@ -1,0 +1,24 @@
+name: Runner python environment probe (retypeset phase 2)
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Probe python, pip and pypdf availability
+        shell: bash
+        run: |
+          set -x
+          python3 --version
+          python3 -m pip --version || echo "PIP-MISSING"
+          python3 -c "import pypdf" 2>&1 || echo "PYPDF-IMPORT-FAILED"
+          python3 -m pip install --disable-pip-version-check pypdf 2>&1 | tail -5 || echo "PIP-INSTALL-FAILED"
+          python3 -c "import pypdf, sys; print('pypdf ok', pypdf.__version__)" 2>&1 || echo "PYPDF-STILL-FAILED"
+          python3 -m pip install --disable-pip-version-check --break-system-packages pypdf 2>&1 | tail -3 || true
+          python3 -c "import pypdf; print('pypdf ok after break-system-packages', pypdf.__version__)" 2>&1 || echo "STILL-FAILED-EVEN-WITH-FLAG"

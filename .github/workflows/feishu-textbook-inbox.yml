@@ -239,7 +239,7 @@ jobs:
           backoff = dt.timedelta(minutes=float(os.environ.get("FAILURE_BACKOFF_MINUTES", "45")))
 
           # 失败的编译不会写 built_at（manifest 没被提交），若只按 built_at 节流，
-          # 一次失败会让每一轮心跳都重新点火，十分钟一次地刷飞书。所以先看
+          # 一次失败会让每一轮心跳都重新点火，五分钟一次地刷飞书。所以先看
           # 「最近一次编译尝试」本身：失败后进入冷却，别自动连环重试。
           last_attempt = None
           for item in busy:
